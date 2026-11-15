@@ -1,0 +1,3 @@
+# Independent mathematical reference dependency.
+# Also requires a local MPFR >= 4.2 shared library on an LP64 platform.
+sympy==1.14.0

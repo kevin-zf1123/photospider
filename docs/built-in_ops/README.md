@@ -14,7 +14,7 @@
 | --- | --- |
 | [文档组织与规格模板](00-foundation/spec-template.md) | 主题页与英文规格的职责、规格包含的内容与验收模板 |
 | [编译阶段与产物 API](../kernel-architecture/Compiler-and-Execution.md#compiler-artifacts) | CFG/SSA、静态 Plan、`.psir`/`.psxp` 保存与加载及错误处理 |
-| [独立算子 oracle](../../oracle/ops/README.md) | 数值、生成、蒙版和滤镜参考程序及复现入口 |
+| [独立算子 oracle](../../oracle/ops/README.md) | 数值、图像处理、几何与投影参考程序及复现入口 |
 | [综合研究报告](00-foundation/research-report.md) | 主要结论、设计取舍、专项核验与实施建议 |
 | [候选依赖](00-foundation/dependencies.md) | 第三方库的职责、版本、许可标识和适配边界 |
 | [公共数据与执行约定](00-foundation/contracts.md) | 数组、图像、颜色、alpha、单位、Region、确定性、错误 |
@@ -28,8 +28,8 @@
 | [频域与修复](05-filter/frequency-restoration.md) | FFT、PSD 基础、反卷积、去噪、图像修复 |
 | [散景与光学](06-optics/bokeh.md) | 固定/可变 PSF、CoC、深度、光谱、优化 |
 | [调色](07-grade/adjustments.md) | 101 个成员：基础调色、多模型渐变映射、四条亮度路径、局部细节、加权统计、调色板抖动与半色调 |
-| [几何变换](08-transform/geometry.md) | 重采样、仿射、STMap、置换、液化 |
-| [鱼眼与投影](08-transform/projections.md) | 投影模型、畸变校正及 3D 光栅化边界 |
+| [几何变换](08-transform/geometry.md) | 49 个成员：raw 重采样、仿射、唯一逆、控制网格、液化、镜头与 footprint |
+| [鱼眼与投影](08-transform/projections.md) | 21 个成员：相机投影、球面图、最近表面光栅化、raw resolve 与径向深度 |
 | [混合与合成](09-composite/blending.md) | 线性／编码域覆盖合成、逐通道及原生模型颜色混合 |
 | [抠像与 matte](09-composite/keying.md) | 色键、背景估计、matting、去溢色与边缘延色 |
 | [绘制与修补研究](09-composite/keying-paint.md) | 笔刷、clone、heal 等独立研究入口 |

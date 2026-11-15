@@ -1,73 +1,93 @@
-# 几何变换、重采样与液化
+# 几何变换、raw 重采样与液化
 
-状态Proposed。基础inverse sampler、affine与map合成为D1；非线性网格、逆解与高质量footprint为D2。向量场为Float32/64 `[Hout,Wout,2]`，不是颜色图像。默认像素边界坐标，中心 `(x+.5,y+.5)`；向量分量x,y，数组y,x,c。
+本页是功能导航；`op_specs/` 中的英文共同契约、族契约和逐成员规格是权威定义。本主题包含 49 个成员，状态均为 Proposed；规格成熟度与实现状态分别列示。
 
-核心为`Iout(p)=sample(Iin,M(p))`，M从输出坐标映到输入。OpenCV公开几何变换也以反向取样区分插值与域外扩展；接入其整数像素中心坐标需要±.5适配。[^opencv]
+## 基本约定
 
-## 算子目录
+采用像素边界坐标，中心为 `(ox+x+0.5,oy+y+0.5)`，x 向右、y 向下；图像 shape 为 `[H,W,C]`，映射分量顺序为 x、y。画布和坐标原点显式绑定。图像通道一律按 raw 数值处理，颜色与 alpha 计算由其他算子组成。
 
-| ID / 功能 | 输入 → 输出 | 参数与实现 | 验收 |
+数值使用原生 FP32/FP64，不要求严格最终舍入。复制与排列保持位模式；几何有效性、图像边界与采样覆盖率分别定义。输入数值和几何域遵循工作区 unchecked 契约。详见[共同契约](op_specs/TRANSFORM_common_contract.md)、[raw 采样](op_specs/GEO_sampling_contract.md)和[投影约定](op_specs/PRJ_projection_contract.md)。
+
+## 族目录
+
+| 族 | 功能 | 成员 | 共同定义 |
 | --- | --- | --- | --- |
-| GEO-01 crop/pad/reformat | image+canvas→image | integer bounds、fit/fill/stretch、pixel aspect；outside=transparent建议 | crop不等于resize；原点/data window与颜色不变 |
-| GEO-02 flip/transpose/rotate90 | image→排列图 | 轴/方向明确、精确copy/view | 整数元素完全保持，奇偶维度 |
-| GEO-03 resize | image+size→image | center convention、filter、antialias=true建议 | 常量、identity、非整数比例、缩小zone plate |
-| GEO-04 map affine | matrix2×3/3×3→map或应用 | input→output还是inverse显式，pivot/rotation/shear顺序 | singular reject、已知点、identity |
-| GEO-05 homography/corner pin | H或四点对应→map | denominator sign/zero与有效域 | 退化点组、无穷远穿越、透视校正 |
-| GEO-06 remap/STMap | image+inverse map→image+validity | pixel/normalized、filter、boundary、map alpha decode | zero displacement identity，方向，input/output不同尺寸 |
-| GEO-07 displacement decode | encoded field→pixel vectors | scale、offset、axis、forward/inverse必填 | .5中性仅是编码约定，signed field直接0中性 |
-| GEO-08 compose maps | M1,M2→M1∘M2 | 先后顺序、map采样核、validity传播 | 非常量场反例，map连续而图像只采样一次 |
-| GEO-09 invert map | forward map→inverse+validity | max iterations、residual tolerance、fold policy | 多对一/空洞/不收敛不能伪造inverse |
-| GEO-10 grid/FFD/TPS/MLS warp | control constraints→map | basis、boundary pins、regularization具名 | 控制点命中、局部/全局影响、折叠 |
-| GEO-11 liquify brush | old map+ordered strokes+freeze mask→map | push/twirl/pucker/bloat/reconstruct，radius/pressure/spacing | stroke顺序、冻结场、重建区域、累计不反复采图 |
-| GEO-12 polar/log-polar | center+scale→map | radius域、angular seam、log base | r=0奇点，域外和inverse |
-| GEO-13 lens distort/undistort | calibration+camera→map | 具名模型、valid FOV、inverse convergence | 网格重投影、畸变边缘、有效mask |
-| GEO-14 reproject/panorama | source/target projection→map | orientation、FOV、chart、pixel aspect | seam/cubemap面边界、未知视角无数据 |
-| GEO-15 mip pyramid/sample footprint | image+map/Jacobian→sampled | reconstruction、max anisotropy、lod规则 | minification与各向异性，质量档误差 |
+| GEO-01 | 裁切、画布与 reformat | [A](op_specs/GEO-01A_crop_integer.md)、[B](op_specs/GEO-01B_pad_canvas.md)、[C](op_specs/GEO-01C_reformat_canvas.md) | [契约](op_specs/GEO_sampling_contract.md) |
+| GEO-02 | 无重建的空间排列 | [A](op_specs/GEO-02A_flip_axes.md)、[B](op_specs/GEO-02B_transpose_xy.md)、[C](op_specs/GEO-02C_rotate_quarter_turns.md) | [契约](op_specs/TRANSFORM_common_contract.md) |
+| GEO-03 | 最近邻、可分离核和面积缩放 | [A](op_specs/GEO-03A_resize_nearest.md)、[B](op_specs/GEO-03B_resize_separable.md)、[C](op_specs/GEO-03C_resize_area.md) | [契约](op_specs/GEO_sampling_contract.md) |
+| GEO-04 | 仿射矩阵、映射与组合 | [A](op_specs/GEO-04A_make_affine_map.md)、[B](op_specs/GEO-04B_build_affine_matrix.md)、[C](op_specs/GEO-04C_warp_affine.md) | [契约](op_specs/TRANSFORM_common_contract.md) |
+| GEO-05 | 单应与四点透视 | [A](op_specs/GEO-05A_make_homography_map.md)、[B](op_specs/GEO-05B_solve_corner_pin.md)、[C](op_specs/GEO-05C_warp_corner_pin.md) | [契约](op_specs/TRANSFORM_common_contract.md) |
+| GEO-06 | raw remap 与归一化 ST 解码 | [A](op_specs/GEO-06A_remap_nearest_raw.md)、[B](op_specs/GEO-06B_remap_filtered_raw.md)、[D](op_specs/GEO-06D_decode_normalized_st.md) | [契约](op_specs/GEO_sampling_contract.md) |
+| GEO-07 | 位移解码与绝对映射转换 | [A](op_specs/GEO-07A_decode_displacement.md)、[B](op_specs/GEO-07B_displacement_to_map.md)、[C](op_specs/GEO-07C_map_to_displacement.md) | [契约](op_specs/TRANSFORM_common_contract.md) |
+| GEO-08 | 映射的有序合成 | [A](op_specs/GEO-08A_compose_maps.md) | [契约](op_specs/GEO_warp_contract.md) |
+| GEO-09 | 完整定义域上的唯一逆 | [A](op_specs/GEO-09A_invert_triangulated_map.md)、[B](op_specs/GEO-09B_invert_bilinear_map.md) | [契约](op_specs/GEO_warp_contract.md) |
+| GEO-10 | 控制网格、FFD、TPS、MLS | [A](op_specs/GEO-10A_make_bilinear_grid_map.md)、[B](op_specs/GEO-10B_make_bspline_ffd_map.md)、[C](op_specs/GEO-10C_make_tps_map.md)、[D](op_specs/GEO-10D_make_mls_affine_map.md)、[E](op_specs/GEO-10E_make_mls_similarity_map.md)、[F](op_specs/GEO-10F_make_mls_rigid_map.md) | [契约](op_specs/GEO_warp_contract.md) |
+| GEO-11 | 单笔液化与有序笔触 | [A](op_specs/GEO-11A_liquify_push.md)、[B](op_specs/GEO-11B_liquify_twirl.md)、[C](op_specs/GEO-11C_liquify_pucker.md)、[D](op_specs/GEO-11D_liquify_bloat.md)、[E](op_specs/GEO-11E_liquify_reconstruct.md)、[F](op_specs/GEO-11F_liquify_ordered_stamps.md) | [契约](op_specs/GEO_warp_contract.md) |
+| GEO-12 | 极坐标与对数极坐标 | [A](op_specs/GEO-12A_make_polar_map.md)、[B](op_specs/GEO-12B_make_unpolar_map.md)、[C](op_specs/GEO-12C_make_logpolar_map.md)、[D](op_specs/GEO-12D_make_unlogpolar_map.md) | [契约](op_specs/GEO-12_polar_contract.md) |
+| GEO-13 | Brown 畸变与镜头采样图 | [A](op_specs/GEO-13A_distort_brown_points.md)、[B](op_specs/GEO-13B_undistort_brown_points.md)、[C](op_specs/GEO-13C_make_lens_map.md) | [契约](op_specs/GEO-13_lens_contract.md) |
+| GEO-14 | 相机重投影与球面图跨缝采样 | [A](op_specs/GEO-14A_make_reprojection_map.md)、[B](op_specs/GEO-14B_sample_chart_seam.md) | [契约](op_specs/PRJ_projection_contract.md) |
+| GEO-15 | mip、显式 LOD、EWA 与 Jacobian | [A](op_specs/GEO-15A_build_box_mip_pyramid.md)、[B](op_specs/GEO-15B_sample_mip_trilinear.md)、[C](op_specs/GEO-15C_sample_ewa_gaussian.md)、[D](op_specs/GEO-15D_estimate_map_jacobian.md) | [契约](op_specs/GEO-15_footprint_contract.md) |
 
-首版默认图像sampler可采用bilinear+域外transparent，resize缩小时必须明确低通；标签/ID采用nearest，normal插值后按语义归一化，flow按数据向量处理。image v1 已支持 finite signed/HDR；具体端口输入子集仍须核验，负瓣核还需明确 alpha 越界和 association 失败规则，不隐式 clip。
+## 执行分类
 
-## 重采样方法
+Tile 表示可按输出区域定义结果，数学依赖仍可能覆盖完整源图或控制点集合。GEO-09A/B 与 GEO-10C 的输出可分 Tile，但有全局输入依赖；GEO-04B、GEO-05B 产出小矩阵，归为 Whole。GEO-01C、04C、05C、11F、13C 是 workflow。其余成员归为 Tile，具体支持集见英文 Behavior。
 
-| 方法 | 成本与用途 | 需要固定的语义 |
-| --- | --- | --- |
-| nearest | 单样本，标签/像素艺术 | halfway tie、坐标原点 |
-| bilinear | 2×2重建 | 适合放大/小变化；大幅缩小不足以低通 |
-| bicubic | 常见4×4 | B/C或a参数、支撑和负瓣；“cubic”不是唯一核 |
-| area/box | 覆盖区域平均 | 对缩小像素面积积分，边缘分母 |
-| Lanczos | sinc窗，support=2/3等显式 | ringing、negative与alpha超界策略 |
-| EWA | Jacobian椭圆footprint，mip可选 | anisotropy cap改变模糊，核/LOD/质量档固定 |
+## 逐成员入口
 
-`J=∂M/∂p`决定输出像素在源图中的footprint，缩小方向必须预滤波。EWA与mip路线可参考PBRT，但导数质量、最大各向异性和边界策略必须成为本op参数。[^pbr] 颜色图像在指定线性premul空间重采样，非线性色彩空间/straight边缘先显式转换；data map不做gamma或ICC。
+| ID / 功能 | 类别 / 成熟度 | 执行 | 提议 key | 实现状态 |
+| --- | --- | --- | --- | --- |
+| [GEO-01A 整数裁切](op_specs/GEO-01A_crop_integer.md) | primitive / D1_draft | Tile | `transform.crop_integer` | not_implemented |
+| [GEO-01B 画布扩展与整数边界](op_specs/GEO-01B_pad_canvas.md) | primitive / D1_draft | Tile | `transform.pad_canvas` | not_implemented |
+| [GEO-01C fit／fill／stretch 组合](op_specs/GEO-01C_reformat_canvas.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-02A 水平／垂直翻转](op_specs/GEO-02A_flip_axes.md) | primitive / D1_draft | Tile | `transform.flip_axes` | not_implemented |
+| [GEO-02B 空间轴转置](op_specs/GEO-02B_transpose_xy.md) | primitive / D1_draft | Tile | `transform.transpose_xy` | not_implemented |
+| [GEO-02C 整数 90° 旋转](op_specs/GEO-02C_rotate_quarter_turns.md) | primitive / D1_draft | Tile | `transform.rotate_quarter_turns` | not_implemented |
+| [GEO-03A 最近邻缩放](op_specs/GEO-03A_resize_nearest.md) | primitive / D1_draft | Tile | `transform.resize_nearest` | not_implemented |
+| [GEO-03B 可分离核缩放](op_specs/GEO-03B_resize_separable.md) | primitive / D1_draft | Tile | `transform.resize_separable` | not_implemented |
+| [GEO-03C 面积积分缩放](op_specs/GEO-03C_resize_area.md) | primitive / D1_draft | Tile | `transform.resize_area` | not_implemented |
+| [GEO-04A 仿射采样映射](op_specs/GEO-04A_make_affine_map.md) | primitive / D1_draft | Tile | `transform.make_affine_map` | not_implemented |
+| [GEO-04B 仿射矩阵构造](op_specs/GEO-04B_build_affine_matrix.md) | primitive / D1_draft | Whole | `transform.build_affine_matrix` | not_implemented |
+| [GEO-04C 仿射变换组合](op_specs/GEO-04C_warp_affine.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-05A 单应采样映射](op_specs/GEO-05A_make_homography_map.md) | primitive / D1_draft | Tile | `transform.make_homography_map` | not_implemented |
+| [GEO-05B 四点 corner pin 求解](op_specs/GEO-05B_solve_corner_pin.md) | primitive / D1_draft | Whole | `transform.solve_corner_pin` | not_implemented |
+| [GEO-05C 四点透视变换组合](op_specs/GEO-05C_warp_corner_pin.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-06A 最近邻 raw remap](op_specs/GEO-06A_remap_nearest_raw.md) | primitive / D1_draft | Tile | `transform.remap_nearest_raw` | not_implemented |
+| [GEO-06B 滤波 raw remap](op_specs/GEO-06B_remap_filtered_raw.md) | primitive / D1_draft | Tile | `transform.remap_filtered_raw` | not_implemented |
+| [GEO-06D 归一化 ST 解码](op_specs/GEO-06D_decode_normalized_st.md) | primitive / D1_draft | Tile | `transform.decode_normalized_st` | not_implemented |
+| [GEO-07A 位移编码解码](op_specs/GEO-07A_decode_displacement.md) | primitive / D1_draft | Tile | `transform.decode_displacement` | not_implemented |
+| [GEO-07B 位移转绝对映射](op_specs/GEO-07B_displacement_to_map.md) | primitive / D1_draft | Tile | `transform.displacement_to_map` | not_implemented |
+| [GEO-07C 绝对映射转位移](op_specs/GEO-07C_map_to_displacement.md) | primitive / D1_draft | Tile | `transform.map_to_displacement` | not_implemented |
+| [GEO-08A 映射合成](op_specs/GEO-08A_compose_maps.md) | primitive / D1_draft | Tile | `transform.compose_maps` | not_implemented |
+| [GEO-09A 三角片映射求逆](op_specs/GEO-09A_invert_triangulated_map.md) | primitive / D1_draft | Tile（全局输入） | `transform.invert_triangulated_map` | not_implemented |
+| [GEO-09B 双线性映射求逆](op_specs/GEO-09B_invert_bilinear_map.md) | primitive / D1_draft | Tile（全局输入） | `transform.invert_bilinear_map` | not_implemented |
+| [GEO-10A 双线性控制网格](op_specs/GEO-10A_make_bilinear_grid_map.md) | primitive / D1_draft | Tile | `transform.make_bilinear_grid_map` | not_implemented |
+| [GEO-10B 三次 B-spline FFD](op_specs/GEO-10B_make_bspline_ffd_map.md) | primitive / D1_draft | Tile | `transform.make_bspline_ffd_map` | not_implemented |
+| [GEO-10C 薄板样条 TPS](op_specs/GEO-10C_make_tps_map.md) | primitive / D1_draft | Tile（全局输入） | `transform.make_tps_map` | not_implemented |
+| [GEO-10D 仿射 MLS](op_specs/GEO-10D_make_mls_affine_map.md) | primitive / D1_draft | Tile | `transform.make_mls_affine_map` | not_implemented |
+| [GEO-10E 相似变换 MLS](op_specs/GEO-10E_make_mls_similarity_map.md) | primitive / D1_draft | Tile | `transform.make_mls_similarity_map` | not_implemented |
+| [GEO-10F 刚性 MLS](op_specs/GEO-10F_make_mls_rigid_map.md) | primitive / D1_draft | Tile | `transform.make_mls_rigid_map` | not_implemented |
+| [GEO-11A 推移液化](op_specs/GEO-11A_liquify_push.md) | primitive / D1_draft | Tile | `transform.liquify_push` | not_implemented |
+| [GEO-11B 旋涡液化](op_specs/GEO-11B_liquify_twirl.md) | primitive / D1_draft | Tile | `transform.liquify_twirl` | not_implemented |
+| [GEO-11C 收缩液化](op_specs/GEO-11C_liquify_pucker.md) | primitive / D1_draft | Tile | `transform.liquify_pucker` | not_implemented |
+| [GEO-11D 膨胀液化](op_specs/GEO-11D_liquify_bloat.md) | primitive / D1_draft | Tile | `transform.liquify_bloat` | not_implemented |
+| [GEO-11E 向参考映射重建](op_specs/GEO-11E_liquify_reconstruct.md) | primitive / D1_draft | Tile | `transform.liquify_reconstruct` | not_implemented |
+| [GEO-11F 有序液化笔触组合](op_specs/GEO-11F_liquify_ordered_stamps.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-12A 极坐标展开映射](op_specs/GEO-12A_make_polar_map.md) | primitive / D1_draft | Tile | `transform.make_polar_map` | not_implemented |
+| [GEO-12B 极坐标还原映射](op_specs/GEO-12B_make_unpolar_map.md) | primitive / D1_draft | Tile | `transform.make_unpolar_map` | not_implemented |
+| [GEO-12C 对数极坐标展开映射](op_specs/GEO-12C_make_logpolar_map.md) | primitive / D1_draft | Tile | `transform.make_logpolar_map` | not_implemented |
+| [GEO-12D 对数极坐标还原映射](op_specs/GEO-12D_make_unlogpolar_map.md) | primitive / D1_draft | Tile | `transform.make_unlogpolar_map` | not_implemented |
+| [GEO-13A Brown 正向畸变](op_specs/GEO-13A_distort_brown_points.md) | primitive / D1_draft | Tile | `transform.distort_brown_points` | not_implemented |
+| [GEO-13B Brown 唯一逆畸变](op_specs/GEO-13B_undistort_brown_points.md) | primitive / D1_draft | Tile | `transform.undistort_brown_points` | not_implemented |
+| [GEO-13C 镜头采样映射组合](op_specs/GEO-13C_make_lens_map.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-14A 相机旋转重投影映射](op_specs/GEO-14A_make_reprojection_map.md) | primitive / D1_draft | Tile | `transform.make_reprojection_map` | not_implemented |
+| [GEO-14B 球面图跨缝 raw 采样](op_specs/GEO-14B_sample_chart_seam.md) | primitive / D1_draft | Tile | `transform.sample_chart_seam` | not_implemented |
+| [GEO-15A raw box mip 金字塔](op_specs/GEO-15A_build_box_mip_pyramid.md) | primitive / D1_draft | Tile | `transform.build_box_mip_pyramid` | not_implemented |
+| [GEO-15B 显式 LOD 三线性采样](op_specs/GEO-15B_sample_mip_trilinear.md) | primitive / D1_draft | Tile | `transform.sample_mip_trilinear` | not_implemented |
+| [GEO-15C Gaussian EWA 椭圆采样](op_specs/GEO-15C_sample_ewa_gaussian.md) | primitive / D1_draft | Tile | `transform.sample_ewa_gaussian` | not_implemented |
+| [GEO-15D 映射 Jacobian 差分](op_specs/GEO-15D_estimate_map_jacobian.md) | primitive / D1_draft | Tile | `transform.estimate_map_jacobian` | not_implemented |
 
-## 液化的映射合成
+## 相关入口
 
-若M1(p)=p+d1(p)，M2(p)=p+d2(p)，依次重采样的整体映射为M1(M2(p))，总位移是 `d2(p)+d1(p+d2(p))`，一般不是d1(p)+d2(p)。
+GEO-06 的原生目录包含 A、B、D；颜色与 alpha 处理在外部组合。既有 `image.stmap` 接口的当前行为见[内核依赖采样说明](../../kernel-architecture/Dependency-Sampling.md)，不代表此处提议的 raw 成员已经注册。
 
-反例：p=(.2,.3)、d1(x,y)=(x,0)、d2=(1,0)，正确总位移(2.2,0)，直接相加(1.2,0)。保留原始图像与累计map，最后采样一次以减少图像反复重建损失；map自身的插值误差仍需测量。
-
-冻结mask控制编辑是否改变map，与最终`mix(original,warped,mask)`是两种不同语义。brush按固定空间spacing积分，pressure/density/flow、重建强度与撤销由宿主传入有序数据。Adobe公开Liquify工具名称和控件，内部核未公开；数学版采用具名radial kernel或MLS/FFD，不声称兼容。[^liquify][^mls]
-
-## STMap互操作
-
-Nuke官方STMap以归一化U/V表示绝对源位置，左下(0,0)、右上(1,1)，并有UV premultiplied选项。[^nuke] 应提供具名`decode_nuke_st`适配与测试；精确半像素换算需真实fixture确认。图中颜色编码外观不改变它是数据图的事实。
-
-## Region、资源与验收
-
-affine 可映射矩形顶点后扩大 filter footprint；homography 须排除分母零点。任意非线性映射可能存在内部极值、缝和跨面采样，只看四角不能保证输入 bbox 保守。静态 mapper 必须在编译期给出所有合法运行时地址的有限集合。当前 `image.stmap` 对每个输出 tile 声明所选 batch 的完整 source 空间域和覆盖该输出的 map tiles；执行时读取 UV 并在固定 reads 内选择 bilinear taps。Source 依赖覆盖该 batch 的完整空间域，map 依赖按其自身网格闭包。更一般的 warp 仍需实现各自的静态范围证明和数值校验。
-
-验收包括整数排列bit保持、identity map、已知点、map合成反例、bilinear解析2×2、常量保持、zero/negative scale、极点、odd尺寸、alpha边缘与zone plate缩小频谱。complete-input/ROI/tile一致与前向dirty传播分别检查；局部编辑map不总意味着只读局部源。
-
-典型链路：`grid→noise/brush deformation→compose→remap original→validity→composite`；`lens calibration→undistort map→复用多个帧/图像`。
-
-## 来源
-
-[^opencv]: OpenCV，[*Geometric Image Transformations*](https://docs.opencv.org/4.13.0/da/d54/group__imgproc__transform.html)，4.13.0。
-[^pbr]: Pharr、Jakob、Humphreys，[*Image Texture*](https://www.pbr-book.org/4ed/Textures_and_Materials/Image_Texture)，PBRT4，2023。
-[^mls]: Schaefer、McPhail、Warren，[*Image Deformation Using Moving Least Squares*](https://people.engr.tamu.edu/schaefer/research/mls.pdf)，SIGGRAPH2006。
-[^nuke]: Foundry，[*STMap*](https://learn.foundry.com/nuke/content/reference_guide/transform_nodes/stmap.html)，滚动参考；[SplineWarp](https://learn.foundry.com/nuke/content/reference_guide/transform_nodes/splinewarp.html)记录不同warp版本的影响范围差异。
-
-## STMap 接口
-
-`image.stmap(source,map,boundary)` 接收单 Tensor Float32 HWC RGBA source 和 Float64 `[Ho,Wo,2]` map。Source batch 保留到输出；无 batch map 广播，带 batch map 必须匹配 source。输出仅有 `value`，使用 `photospider.image` v1/member `pixels`。UV 为绝对来源像素中心坐标，filter 固定 bilinear，boundary 必填且支持 constant/clamp/wrap/reflect/mirror。Normalized UV、其他 filter、map alpha decode 和 validity 输出仍属于提议目录，不是此接口参数。
-
-默认 straight alpha 的重采样在算子内部计算 `A=ΣwᵢAᵢ` 和 `RGB=ΣwᵢAᵢRGBᵢ/A`；A 为零时 RGB 为正零。Kernel 不转换或认证 association。STMap 不执行颜色空间转换，data map 不作为颜色处理。依赖范围见[依赖采样](../../kernel-architecture/Dependency-Sampling.md)。
+[研究来源](research-sources.md) · [数学 oracle](../../../oracle/ops/08-transform/README.md) · [相机投影](projections.md) · [总目录](../README.md)

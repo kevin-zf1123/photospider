@@ -11,7 +11,8 @@ Each area groups existing references by specification family (`num01/`, `crv01/`
 | Numeric and curves | [`numeric/`](numeric/) | [Numeric oracle README](numeric/README.md) |
 | Ordered numeric reductions/scans | [`numeric/common/ordered.hpp`](numeric/common/ordered.hpp) | Strict binary64 left-fold reference |
 | Format/color mapping and conversion | [`format_color/`](format_color/) | Independent coordinate, byte, tile and quantization references; FMT/alpha goldens and generators |
-| STMap | [`transform/geo06/reference.hpp`](transform/geo06/reference.hpp) | Scalar boundary/interpolation reference and sample inputs |
+| Existing image.stmap | [`transform/geo06/reference.hpp`](transform/geo06/reference.hpp) | Legacy RGBA boundary/interpolation reference; separate from the raw transform specifications |
+| Raw geometry and projection | [`08-transform/`](08-transform/) | [Transform mathematical oracle README](08-transform/README.md) |
 | Generation | [`generation/`](generation/) | [Generation oracle README](generation/README.md) |
 | Mask and morphology | [`mask_morphology/`](mask_morphology/) | [Mask oracle README](mask_morphology/README.md) |
 | Filter and restoration | [`filter/`](filter/) | [Filter oracle README](filter/README.md) |
