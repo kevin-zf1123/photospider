@@ -5,12 +5,12 @@ kind: workflow
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented_public_authoring_helper
 clarification_status: complete
 parent_id: GEO-04
 function: warp_affine
 execution: workflow
-proposed_operation_keys: []
+operation_keys: []
 ---
 
 # GEO-04C: warp_affine
@@ -23,12 +23,12 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `source` | D7 (nearest); D (filtered) | `[Hs,Ws,C]` | Raw source channels. |
-| `matrix` | Float32/64 | `[2,3]` | Finite affine coefficients; source/target direction is explicit. |
-| `border` | D7 (nearest); D (filtered) | `[C]` | Per-channel constant used only by constant boundary extension. |
-| `invalid_fill` | D7 (nearest); D (filtered) | `[C]` | Per-channel value selected for invalid sampling queries. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `source` | `values` | D7 (nearest); D (filtered) | `[Hs,Ws,C]` | Raw source channels. |
+| `matrix` | Sole member | Float32/64 | `[2,3]` | Finite affine coefficients; source/target direction is explicit. |
+| `border` | Sole member | D7 (nearest); D (filtered) | `[C]` | Per-channel constant used only by constant boundary extension. |
+| `invalid_fill` | Sole member | D7 (nearest); D (filtered) | `[C]` | Per-channel value selected for invalid sampling queries. |
 
 ### Outputs
 
@@ -50,6 +50,22 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 | `sampler_parameters` | Only the sampler-specific fields listed in Behavior; fixed workflow bindings are excluded | Required |
 
 Parameter types and defaults inherit the [shared parameter rules](TRANSFORM_common_contract.md#shared-parameters). Tensor inputs are runtime values. Structural shape constraints and unchecked numeric premises follow the common contract.
+
+### Public authoring binding
+
+Declared in `photospider/ops/transform.hpp`:
+
+```cpp
+Result<WorkflowNodeOutput> ps::transform::warp_affine(
+    WorkflowDocument& document, WorkflowInput source, WorkflowInput matrix,
+    WorkflowInput border, WorkflowInput invalid_fill,
+    const WarpAffineOptions& options);
+```
+
+`WarpAffineOptions` binds source_frame, target_canvas, direction, MapD and the
+explicit `SamplerOptions`. Expansion produces GEO-04A followed by GEO-06A or
+GEO-06B; both sampler map ports reference the generated Result's map and valid
+Tensor members. GEO-04C itself has no operation key.
 
 ## Mathematics
 

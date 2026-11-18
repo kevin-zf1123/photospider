@@ -19,7 +19,9 @@ All image channels are independent raw numbers. No channel count, channel positi
 
 ## Results, tensors and types
 
-Each ordinary input port is a Result containing the named Tensor described by its member table; each output name denotes a Tensor member of the output Result. Tables list ports in binding order. Unless a member states a static conditional expansion, every listed input is required, including a border or fill whose values are unused in a particular evaluation. There are no implicit casts or implicit constant inputs. A named pyramid is one Result with statically named Tensor members, not a new runtime collection type. Authoring bindings describe a finite workflow expansion and are not runtime tensors.
+Each ordinary input port accepts a Result. Input tables list roles in binding order. In tables with a **Tensor member** column, a key selects that member of the Result, and **Sole member** selects the only Tensor regardless of its key. An upstream Result may supply additional members when the port selects by key. In other input tables the listed name identifies the required Tensor unless the member specification gives a different binding.
+
+Each output name denotes a Tensor member of the output Result. Unless a member states a static conditional expansion, every listed input is required, including a border or fill whose values are unused in a particular evaluation. There are no implicit casts or implicit constant inputs. A named pyramid is one Result with statically named Tensor members, not a new runtime collection type. Authoring bindings describe a finite workflow expansion and are not runtime tensors.
 
 | Symbol | Definition |
 | --- | --- |

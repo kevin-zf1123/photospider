@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-04
 function: build_affine_matrix
 execution: whole
-proposed_operation_keys:
+operation_keys:
   - transform.build_affine_matrix
 ---
 
@@ -24,13 +24,13 @@ Inherits the [common contract](TRANSFORM_common_contract.md).
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `pivot` | Float64 | `[2]` | Finite pivot coordinates in pixels. |
-| `translation` | Float64 | `[2]` | Finite x,y translation in pixels. |
-| `scale` | Float64 | `[2]` | Finite component scale factors. |
-| `shear` | Float64 | `[2]` | Finite x,y shear slopes, not angles. |
-| `angle_degree` | Float64 | `[1]` | Finite clockwise angle in degrees. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `pivot` | Sole member | Float64 | `[2]` | Finite pivot coordinates in pixels. |
+| `translation` | Sole member | Float64 | `[2]` | Finite x,y translation in pixels. |
+| `scale` | Sole member | Float64 | `[2]` | Finite component scale factors. |
+| `shear` | Sole member | Float64 | `[2]` | Finite x,y shear slopes, not angles. |
+| `angle_degree` | Sole member | Float64 | `[1]` | Finite clockwise angle in degrees. |
 
 ### Outputs
 

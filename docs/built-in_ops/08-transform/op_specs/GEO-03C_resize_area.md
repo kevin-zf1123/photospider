@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-03
 function: resize_area
 execution: tile
-proposed_operation_keys:
+operation_keys:
   - transform.resize_area
 ---
 
@@ -24,10 +24,10 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `input` | D | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
-| `border` | D | `[C]` | Per-channel constant used only by constant boundary extension. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `input` | `values` | D | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
+| `border` | Sole member | D | `[C]` | Per-channel constant used only by constant boundary extension. |
 
 ### Outputs
 
@@ -49,6 +49,10 @@ Parameter types and defaults inherit the [shared parameter rules](TRANSFORM_comm
 ## Mathematics
 
 Output pixel (i,j) covers the source rectangle `[ox+i*Ws/Wo,ox+(i+1)*Ws/Wo] × [oy+j*Hs/Ho,oy+(j+1)*Hs/Ho]`. Integrate the source piecewise-constant cells using overlap area divided by the complete rectangle area.
+
+### Native evaluation profile
+
+General area-weighted intermediates use Float64. When each axis has exactly two distinct taps of weight `1/2`, the evaluator uses the same bounded native average `((a+b)+(c+d))/4` as the [separable native evaluation profile](GEO-03B_resize_separable.md#native-evaluation-profile): finite Float32 magnitudes at most 4 admit the native form, and larger magnitudes retain Float64 intermediates. Actual unit-weight area samples preserve the original element bits, including when adjacent outputs require weighted evaluation.
 
 ## Behavior
 

@@ -8,6 +8,8 @@
 
 数值使用原生 FP32/FP64，不要求严格最终舍入。复制与排列保持位模式；几何有效性、图像边界与采样覆盖率分别定义。输入数值和几何域遵循工作区 unchecked 契约。详见[共同契约](op_specs/TRANSFORM_common_contract.md)、[raw 采样](op_specs/GEO_sampling_contract.md)和[投影约定](op_specs/PRJ_projection_contract.md)。
 
+GEO-01 至 GEO-04 的图像输入端口按成员键 `values` 读取图像，可直接接收带 `valid`、`in_bounds` 的采样结果。边界值、无效填充值和仿射控制量各自绑定只含一个 Tensor 的 Result，成员名由调用方指定。
+
 ## 族目录
 
 | 族 | 功能 | 成员 | 共同定义 |
@@ -34,25 +36,25 @@ Tile 表示可按输出区域定义结果，数学依赖仍可能覆盖完整源
 
 ## 逐成员入口
 
-| ID / 功能 | 类别 / 成熟度 | 执行 | 提议 key | 实现状态 |
+| ID / 功能 | 类别 / 成熟度 | 执行 | 算子 key | 实现状态 |
 | --- | --- | --- | --- | --- |
-| [GEO-01A 整数裁切](op_specs/GEO-01A_crop_integer.md) | primitive / D1_draft | Tile | `transform.crop_integer` | not_implemented |
-| [GEO-01B 画布扩展与整数边界](op_specs/GEO-01B_pad_canvas.md) | primitive / D1_draft | Tile | `transform.pad_canvas` | not_implemented |
-| [GEO-01C fit／fill／stretch 组合](op_specs/GEO-01C_reformat_canvas.md) | workflow / D1_draft | Workflow | — | not_implemented |
-| [GEO-02A 水平／垂直翻转](op_specs/GEO-02A_flip_axes.md) | primitive / D1_draft | Tile | `transform.flip_axes` | not_implemented |
-| [GEO-02B 空间轴转置](op_specs/GEO-02B_transpose_xy.md) | primitive / D1_draft | Tile | `transform.transpose_xy` | not_implemented |
-| [GEO-02C 整数 90° 旋转](op_specs/GEO-02C_rotate_quarter_turns.md) | primitive / D1_draft | Tile | `transform.rotate_quarter_turns` | not_implemented |
-| [GEO-03A 最近邻缩放](op_specs/GEO-03A_resize_nearest.md) | primitive / D1_draft | Tile | `transform.resize_nearest` | not_implemented |
-| [GEO-03B 可分离核缩放](op_specs/GEO-03B_resize_separable.md) | primitive / D1_draft | Tile | `transform.resize_separable` | not_implemented |
-| [GEO-03C 面积积分缩放](op_specs/GEO-03C_resize_area.md) | primitive / D1_draft | Tile | `transform.resize_area` | not_implemented |
-| [GEO-04A 仿射采样映射](op_specs/GEO-04A_make_affine_map.md) | primitive / D1_draft | Tile | `transform.make_affine_map` | not_implemented |
-| [GEO-04B 仿射矩阵构造](op_specs/GEO-04B_build_affine_matrix.md) | primitive / D1_draft | Whole | `transform.build_affine_matrix` | not_implemented |
-| [GEO-04C 仿射变换组合](op_specs/GEO-04C_warp_affine.md) | workflow / D1_draft | Workflow | — | not_implemented |
+| [GEO-01A 整数裁切](op_specs/GEO-01A_crop_integer.md) | primitive / D1_draft | Tile | `transform.crop_integer` | implemented |
+| [GEO-01B 画布扩展与整数边界](op_specs/GEO-01B_pad_canvas.md) | primitive / D1_draft | Tile | `transform.pad_canvas` | implemented |
+| [GEO-01C fit／fill／stretch 组合](op_specs/GEO-01C_reformat_canvas.md) | workflow / D1_draft | Workflow | — | implemented_public_authoring_helper |
+| [GEO-02A 水平／垂直翻转](op_specs/GEO-02A_flip_axes.md) | primitive / D1_draft | Tile | `transform.flip_axes` | implemented |
+| [GEO-02B 空间轴转置](op_specs/GEO-02B_transpose_xy.md) | primitive / D1_draft | Tile | `transform.transpose_xy` | implemented |
+| [GEO-02C 整数 90° 旋转](op_specs/GEO-02C_rotate_quarter_turns.md) | primitive / D1_draft | Tile | `transform.rotate_quarter_turns` | implemented |
+| [GEO-03A 最近邻缩放](op_specs/GEO-03A_resize_nearest.md) | primitive / D1_draft | Tile | `transform.resize_nearest` | implemented |
+| [GEO-03B 可分离核缩放](op_specs/GEO-03B_resize_separable.md) | primitive / D1_draft | Tile | `transform.resize_separable` | implemented |
+| [GEO-03C 面积积分缩放](op_specs/GEO-03C_resize_area.md) | primitive / D1_draft | Tile | `transform.resize_area` | implemented |
+| [GEO-04A 仿射采样映射](op_specs/GEO-04A_make_affine_map.md) | primitive / D1_draft | Tile | `transform.make_affine_map` | implemented |
+| [GEO-04B 仿射矩阵构造](op_specs/GEO-04B_build_affine_matrix.md) | primitive / D1_draft | Whole | `transform.build_affine_matrix` | implemented |
+| [GEO-04C 仿射变换组合](op_specs/GEO-04C_warp_affine.md) | workflow / D1_draft | Workflow | — | implemented_public_authoring_helper |
 | [GEO-05A 单应采样映射](op_specs/GEO-05A_make_homography_map.md) | primitive / D1_draft | Tile | `transform.make_homography_map` | not_implemented |
 | [GEO-05B 四点 corner pin 求解](op_specs/GEO-05B_solve_corner_pin.md) | primitive / D1_draft | Whole | `transform.solve_corner_pin` | not_implemented |
 | [GEO-05C 四点透视变换组合](op_specs/GEO-05C_warp_corner_pin.md) | workflow / D1_draft | Workflow | — | not_implemented |
-| [GEO-06A 最近邻 raw remap](op_specs/GEO-06A_remap_nearest_raw.md) | primitive / D1_draft | Tile | `transform.remap_nearest_raw` | not_implemented |
-| [GEO-06B 滤波 raw remap](op_specs/GEO-06B_remap_filtered_raw.md) | primitive / D1_draft | Tile | `transform.remap_filtered_raw` | not_implemented |
+| [GEO-06A 最近邻 raw remap](op_specs/GEO-06A_remap_nearest_raw.md) | primitive / D1_draft | Tile | `transform.remap_nearest_raw` | implemented |
+| [GEO-06B 滤波 raw remap](op_specs/GEO-06B_remap_filtered_raw.md) | primitive / D1_draft | Tile | `transform.remap_filtered_raw` | implemented |
 | [GEO-06D 归一化 ST 解码](op_specs/GEO-06D_decode_normalized_st.md) | primitive / D1_draft | Tile | `transform.decode_normalized_st` | not_implemented |
 | [GEO-07A 位移编码解码](op_specs/GEO-07A_decode_displacement.md) | primitive / D1_draft | Tile | `transform.decode_displacement` | not_implemented |
 | [GEO-07B 位移转绝对映射](op_specs/GEO-07B_displacement_to_map.md) | primitive / D1_draft | Tile | `transform.displacement_to_map` | not_implemented |
@@ -83,7 +85,7 @@ Tile 表示可按输出区域定义结果，数学依赖仍可能覆盖完整源
 | [GEO-14B 球面图跨缝 raw 采样](op_specs/GEO-14B_sample_chart_seam.md) | primitive / D1_draft | Tile | `transform.sample_chart_seam` | not_implemented |
 | [GEO-15A raw box mip 金字塔](op_specs/GEO-15A_build_box_mip_pyramid.md) | primitive / D1_draft | Tile | `transform.build_box_mip_pyramid` | not_implemented |
 | [GEO-15B 显式 LOD 三线性采样](op_specs/GEO-15B_sample_mip_trilinear.md) | primitive / D1_draft | Tile | `transform.sample_mip_trilinear` | not_implemented |
-| [GEO-15C Gaussian EWA 椭圆采样](op_specs/GEO-15C_sample_ewa_gaussian.md) | primitive / D1_draft | Tile | `transform.sample_ewa_gaussian` | not_implemented |
+| [GEO-15C Gaussian EWA 椭圆采样](op_specs/GEO-15C_sample_ewa_gaussian.md) | primitive / D1_draft | Tile | `transform.sample_ewa_gaussian` | implemented |
 | [GEO-15D 映射 Jacobian 差分](op_specs/GEO-15D_estimate_map_jacobian.md) | primitive / D1_draft | Tile | `transform.estimate_map_jacobian` | not_implemented |
 
 ## 相关入口

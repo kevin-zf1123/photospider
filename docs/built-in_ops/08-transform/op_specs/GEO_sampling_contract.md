@@ -28,7 +28,7 @@ For filtered reconstruction, use the following even kernels with `r=abs(z)`:
 | mitchell_bc, 1 <= r < 2 | `((-B-6C)r^3+(6B+30C)r^2+(-12B-48C)r+8B+24C)/6` |
 | lanczos2 / lanczos3 | `sincpi(z)*sincpi(z/a)` for r<a, with a=2 / 3 |
 
-Every kernel is zero outside its listed support. `sincpi(0)=1`; nonzero integer zeros of sinc are exact support zeros. `sincpi(z)=sin(pi*z)/(pi*z)` elsewhere. Zero-weight taps are omitted. Keys uses a in [-1,0]. Mitchell uses nonnegative B,C with B+2C=1, interpreted with native floating precision.
+Every kernel is zero outside its listed support. `sincpi(0)=1`; nonzero integer zeros of sinc are exact support zeros. `sincpi(z)=sin(pi*z)/(pi*z)` elsewhere. Zero-weight taps are omitted. For cubic kernels, a tap at an interior polynomial root contributes neither to the support mask nor to the result, including when its sample is NaN. A nonzero lobe adjacent to a root retains its sign and participates in boundary classification and nonfinite propagation. Keys uses a in [-1,0]. Mitchell uses nonnegative B,C with B+2C=1, interpreted with native floating precision.
 
 For each axis, form weights `K((x-(ox+i+1/2))/s)` over the complete finite support in the unbounded integer grid, then normalize by their sum. A valid selected kernel/position has a positive normalization sum. The 2-D weights are the products of the normalized x and y weights. Remap fixes s=1. Resize with antialias=true uses `sx=max(1,Ws/Wo)`, `sy=max(1,Hs/Ho)`; false uses s=1. Native separable evaluation is permitted; no exact intermediate or final rounding is prescribed.
 

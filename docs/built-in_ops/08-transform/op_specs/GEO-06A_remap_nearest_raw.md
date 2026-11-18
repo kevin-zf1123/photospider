@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-06
 function: remap_nearest_raw
 execution: tile
-proposed_operation_keys:
+operation_keys:
   - transform.remap_nearest_raw
 ---
 
@@ -24,13 +24,13 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `source` | D7 | `[Hs,Ws,C]` | Raw source channels. |
-| `map` | Float32/64 | `[Ho,Wo,2]` | Absolute source pixel coordinates in x,y order. |
-| `map_valid` | UInt8 | `[Ho,Wo]` | Explicit map mask, 0 or 1. |
-| `border` | D7 | `[C]` | Per-channel constant used only by constant boundary extension. |
-| `invalid_fill` | D7 | `[C]` | Per-channel value selected for invalid sampling queries. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `source` | `values` | D7 | `[Hs,Ws,C]` | Raw source channels. |
+| `map` | `map` | Float32/64 | `[Ho,Wo,2]` | Absolute source pixel coordinates in x,y order. |
+| `map_valid` | `valid` | UInt8 | `[Ho,Wo]` | Explicit map mask, 0 or 1. |
+| `border` | Sole member | D7 | `[C]` | Per-channel constant used only by constant boundary extension. |
+| `invalid_fill` | Sole member | D7 | `[C]` | Per-channel value selected for invalid sampling queries. |
 
 ### Outputs
 

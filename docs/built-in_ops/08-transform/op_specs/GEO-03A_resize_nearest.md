@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-03
 function: resize_nearest
 execution: tile
-proposed_operation_keys:
+operation_keys:
   - transform.resize_nearest
 ---
 
@@ -24,10 +24,10 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `input` | D7 | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
-| `border` | D7 | `[C]` | Per-channel constant used only by constant boundary extension. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `input` | `values` | D7 | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
+| `border` | Sole member | D7 | `[C]` | Per-channel constant used only by constant boundary extension. |
 
 ### Outputs
 

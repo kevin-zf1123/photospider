@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-15
 function: sample_ewa_gaussian
 execution: tile
-proposed_operation_keys:
+operation_keys:
   - transform.sample_ewa_gaussian
 ---
 
@@ -24,15 +24,15 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO-15_footpri
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `source` | D | `[Hs,Ws,C]` | Raw source channels. |
-| `map` | Float32/64 | `[Ho,Wo,2]` | Absolute source pixel coordinates in x,y order. |
-| `map_valid` | UInt8 | `[Ho,Wo]` | Explicit map mask, 0 or 1. |
-| `jacobian` | Float32/64 | `[Ho,Wo,2,2]` | Source-coordinate rows, target-coordinate columns; finite where valid. |
-| `jacobian_valid` | UInt8 | `[Ho,Wo]` | Explicit validity of each Jacobian. |
-| `border` | D | `[C]` | Per-channel constant used only by constant boundary extension. |
-| `invalid_fill` | D | `[C]` | Per-channel value selected for invalid sampling queries. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `source` | `values` | D | `[Hs,Ws,C]` | Raw source channels. |
+| `map` | `map` | Float32/64 | `[Ho,Wo,2]` | Absolute source pixel coordinates in x,y order. |
+| `map_valid` | `valid` | UInt8 | `[Ho,Wo]` | Explicit map mask, 0 or 1. |
+| `jacobian` | Sole member | Float32/64 | `[Ho,Wo,2,2]` | Source-coordinate rows, target-coordinate columns; finite where valid. |
+| `jacobian_valid` | Sole member | UInt8 | `[Ho,Wo]` | Explicit validity of each Jacobian. |
+| `border` | Sole member | D | `[C]` | Per-channel constant used only by constant boundary extension. |
+| `invalid_fill` | Sole member | D | `[C]` | Per-channel value selected for invalid sampling queries. |
 
 ### Outputs
 

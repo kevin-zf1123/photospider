@@ -5,12 +5,12 @@ kind: primitive
 category: 08-transform
 status: Proposed
 document_maturity: D1_draft
-implementation_status: not_implemented
+implementation_status: implemented
 clarification_status: complete
 parent_id: GEO-03
 function: resize_separable
 execution: tile
-proposed_operation_keys:
+operation_keys:
   - transform.resize_separable
 ---
 
@@ -24,10 +24,10 @@ Inherits the [common contract](TRANSFORM_common_contract.md) and [GEO_sampling_c
 
 ### Inputs
 
-| Name | Dtype | Shape | Meaning |
-| --- | --- | --- | --- |
-| `input` | D | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
-| `border` | D | `[C]` | Per-channel constant used only by constant boundary extension. |
+| Input role | Tensor member | Dtype | Shape | Meaning |
+| --- | --- | --- | --- | --- |
+| `input` | `values` | D | `[Hs,Ws,C]` | Raw channels; spatial extent matches source_frame. |
+| `border` | Sole member | D | `[C]` | Per-channel constant used only by constant boundary extension. |
 
 ### Outputs
 
@@ -52,6 +52,14 @@ Parameter types and defaults inherit the [shared parameter rules](TRANSFORM_comm
 ## Mathematics
 
 For output local center (i+1/2,j+1/2), the source coordinate is `(source_ox+(i+1/2)*Ws/Wo,source_oy+(j+1/2)*Hs/Ho)`. Output shape is target_canvas height,width,C. Pixel aspects do not add an implicit correction; use GEO-01C for aspect-aware framing. Kernels are linear, keys_a, mitchell_bc, lanczos2 and lanczos3. Antialias scales the support independently along each shrinking axis as specified in the sampling contract. Normalize over the complete support before integer boundary extension.
+
+### Native evaluation profile
+
+General weighted intermediates use Float64. For adjacent outputs whose actual axis taps share the same two source indices with complementary weights `(3/4,1/4)` and `(1/4,3/4)`, the evaluator shares the two horizontal reconstructions and their vertical combinations. Repeated clamp endpoint taps retain their original weights. A true unit-weight copy retains the original element bits.
+
+For a complementary two-axis block with Float32 source values `v=(a,b,c,d)` in row order, the bounded native form is `h=(3/4)*v+(1/4)*swap_adjacent(v)`, followed by `r=(3/4)*h+(1/4)*swap_rows(h)`. It is used only when all four finite source magnitudes are at most 2; other values retain Float64 evaluation. With `u=2^-24` and `gamma_k=k*u/(1-k*u)`, its absolute rounding bound is `2*gamma_4` plus subnormal terms, below `1e-6` before the common relative tolerance.
+
+For exact half-weight pairs on both axes, the average may be evaluated as `((a+b)+(c+d))/4`. For finite inputs, the Float32 native form requires source magnitudes at most 4; its absolute rounding bound is `4*gamma_2` plus subnormal terms. Larger magnitudes use Float64 intermediates. These forms preserve the selected support and do not introduce contributions from zero-weight taps.
 
 ## Behavior
 
