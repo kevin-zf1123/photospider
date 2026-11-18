@@ -146,6 +146,8 @@ Status register_builtin_operations(OperationRegistry* registry) {
                               register_stmap,
                               register_transform_canvas,
                               register_transform_resize,
+                              register_transform_affine,
+                              register_transform_sampling,
                               register_curve_sample_linear,
                               register_curve_sample_monotone,
                               register_field_apply_lut_1d,

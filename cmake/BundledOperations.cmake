@@ -243,6 +243,8 @@ set(PHOTOSPIDER_OPERATION_SOURCES
   plugins/ops/08-transform/common.cpp
   plugins/ops/08-transform/canvas.cpp
   plugins/ops/08-transform/resize.cpp
+  plugins/ops/08-transform/affine.cpp
+  plugins/ops/08-transform/sampling.cpp
 )
 
 
