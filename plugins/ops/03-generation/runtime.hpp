@@ -128,6 +128,11 @@ struct Program {
   }
   virtual std::vector<ReadRegion> support(unsigned output,
                                           const Region& region) const;
+  // Bundle members may have independent mathematical dependencies.
+  virtual std::vector<ReadRegion> member_support(unsigned output, unsigned,
+                                                 const Region& region) const {
+    return support(output, region);
+  }
   // Collective operators may declare only dependencies of retained ports.
   // The default preserves the original whole-operation support policy.
   virtual std::vector<ReadRegion> collective_support(

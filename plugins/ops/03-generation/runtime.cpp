@@ -96,13 +96,13 @@ constexpr const char* kSymbol = "generation";
 constexpr const char* kContract = "generation-unchecked-v1";
 using Address = std::tuple<unsigned, unsigned, TileIndex>;
 std::vector<Address> reads(const Program& program, unsigned port,
-                           const Region& output, std::uint64_t extent,
-                           const ResourceBudget& budget,
+                           unsigned member, const Region& output,
+                           std::uint64_t extent, const ResourceBudget& budget,
                            std::uint64_t maximum_records,
                            const std::vector<unsigned>* ports = nullptr) {
   std::set<Address> selected;
   const auto support = ports ? program.collective_support(*ports)
-                             : program.support(port, output);
+                             : program.member_support(port, member, output);
   for (const auto& region : support) {
     const auto grid = take(TileGrid::from_schema(
         *program.inputs[region.port].result_schema, extent, region.member));
@@ -168,7 +168,7 @@ Result<OperationProgram> lower(const OperationLowering& query) {
       const auto task = take(builder.add_task(
           kSymbol, kContract, {}, {state.task_scratch(port, region), 0, 0}));
       for (const auto& read :
-           reads(state, port, region, query.tile_extent, budget,
+           reads(state, port, member, region, query.tile_extent, budget,
                  query.limits.maximum_records,
                  state.collective && !state.complete ? &retained_ports
                                                      : nullptr)) {
@@ -317,7 +317,7 @@ Result<ps_prepared_kernel_v8> prepare(const physical::KernelDesc& description,
           retained_ports.push_back(write.port);
     std::sort(retained_ports.begin(), retained_ports.end());
     const auto expected_reads =
-        reads(state, first.port,
+        reads(state, first.port, first.member,
               state.complete || state.collective
                   ? Region{}
                   : fixed_tensor::view_region(first.layout),
