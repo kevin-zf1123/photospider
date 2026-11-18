@@ -141,6 +141,7 @@ def resize(image,out_w,out_h,*,dtype='Float64',kernel='linear',antialias=None,**
     if kernel=='nearest' and antialias is True: raise ValueError('nearest has no antialias option')
     if antialias is None: antialias=kernel!='nearest'
     if out_w<=0 or out_h<=0: raise ValueError('nonpositive output shape')
+    ox,oy=map(F,kwargs.get('origin',(0,0)))
     result=[]
     for y in range(out_h):
         row=[]
@@ -153,7 +154,7 @@ def resize(image,out_w,out_h,*,dtype='Float64',kernel='linear',antialias=None,**
                        for c in range(len(image[0][0]))]
             else:
                 stretch=(max(F(1),F(w,out_w)),max(F(1),F(h,out_h))) if antialias else (1,1)
-                pixel,_=sample(image,F((2*x+1)*w,2*out_w),F((2*y+1)*h,2*out_h),
+                pixel,_=sample(image,ox+F((2*x+1)*w,2*out_w),oy+F((2*y+1)*h,2*out_h),
                                dtype=dtype,kernel=kernel,stretch=stretch,**kwargs)
             row.append(pixel)
         result.append(row)

@@ -240,6 +240,9 @@ set(PHOTOSPIDER_OPERATION_SOURCES
   plugins/ops/01-numeric/numeric_subtract.cpp
   plugins/ops/01-numeric/numeric_variance.cpp
   plugins/ops/08-transform/stmap.cpp
+  plugins/ops/08-transform/common.cpp
+  plugins/ops/08-transform/canvas.cpp
+  plugins/ops/08-transform/resize.cpp
 )
 
 

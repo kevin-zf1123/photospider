@@ -137,6 +137,8 @@ Status register_numeric_variance(OperationRegistry* registry);
 Status register_numeric_sample_expression(OperationRegistry* registry);
 Status register_lut_apply_1d(OperationRegistry* registry);
 Status register_stmap(OperationRegistry* registry);
+Status register_transform_canvas(OperationRegistry* registry);
+Status register_transform_resize(OperationRegistry* registry);
 Status register_curve_sample_linear(OperationRegistry* registry);
 Status register_curve_sample_monotone(OperationRegistry* registry);
 Status register_field_apply_lut_1d(OperationRegistry* registry);
