@@ -25,7 +25,8 @@ yyjson_mut_val* dimensions(JsonWriter* w,
                            const std::vector<std::uint64_t>& values);
 yyjson_mut_val* write_schema(JsonWriter* w, const SchemaTemplate& schema);
 ResourceSet read_resources(const std::string& manifest, Files* files,
-                           const ResourceBudget& root);
+                           const ResourceBudget& root,
+                           const std::string* manifest_text = nullptr);
 std::map<std::string, TileRequest> read_requests(const std::string& manifest,
                                                  Files* files);
 }  // namespace ps::tools

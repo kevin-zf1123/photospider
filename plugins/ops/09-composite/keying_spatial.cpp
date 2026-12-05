@@ -9,6 +9,7 @@
 
 #include "09-composite/keying_common.hpp"
 #include "common/registry.hpp"
+#include "photospider/plugin/initialized_host_scratch.hpp"
 
 namespace ps::plugin_internal::keying {
 template <Kind K>
@@ -1077,7 +1078,7 @@ OperationDefinition spatial_operation(const char* key) {
   if constexpr (K == Kind::Nearest) {
     out.emplace_back("confidence", tensor_schema(ElementType::Float64, {1}));
   }
-  return budgeted_operation(generation::operation(
+  auto op = budgeted_operation(generation::operation(
       key,
       K == Kind::Guided                           ? 3
       : (K == Kind::Nearest || K == Kind::Extend) ? 2
@@ -1085,6 +1086,9 @@ OperationDefinition spatial_operation(const char* key) {
       std::move(p), out, [](const auto& in, const auto& p) {
         return std::make_shared<Spatial<K>>(in, p);
       }));
+  if constexpr (K == Kind::Erode || K == Kind::Dilate)
+    return initialized_host_scratch_operation(std::move(op));
+  return op;
 }
 }  // namespace ps::plugin_internal::keying
 

@@ -779,7 +779,7 @@ int scheduler_allocation_lifetime() {
   for (int fail_after = 0; fail_after < 64 && !completed; ++fail_after) {
     ResourceBudget root;
     const auto bytes =
-        execution_internal::TaskSchedule::metadata_bytes(program, 0);
+        execution_internal::TaskSchedule::metadata_bytes(program, 0, false);
     auto reserved = root.reserve(ResourceCapacity::host(bytes, bytes));
     PS_REQUIRE_OK(reserved);
     auto lease = reserved.take_value();

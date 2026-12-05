@@ -6,15 +6,20 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <utility>
+#include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
 
 #include "photospider/core/checked_math.hpp"
 #include "photospider/core/resource_observation.hpp"
+#include "plugins/executors/physical/cpu_copy.hpp"
 #include "plugins/executors/physical/diagnostics.hpp"
 #include "plugins/executors/physical/native_gpu.hpp"
+#include "src/lib/data/private_host_output.hpp"
+#include "src/lib/data/private_host_scratch.hpp"
 
 namespace ps::execution_internal {
 namespace {
@@ -168,6 +173,50 @@ bool multiply(std::uint64_t a, std::uint64_t b, std::uint64_t* total) {
 }
 }  // namespace
 
+// The Frame owns all pointers. A single slice protects their combined capacity
+// until block exit. Actual payload is committed and withdrawn per allocation.
+struct BlockMemory::PrivateTiles {
+  std::shared_ptr<Slice> charge;
+  PrivateHostRange range;
+  std::vector<std::uint8_t*> pointers;
+  const std::align_val_t alignment{host_page_alignment()};
+  void allocate(physical::Id id) {
+    auto* data =
+        static_cast<std::uint8_t*>(::operator new(range.tile_bytes, alignment));
+    pointers[id - range.first] = data;
+    std::fill_n(data, range.tile_bytes, std::uint8_t{});
+    charge->committed += range.tile_bytes;
+    core_internal::ResourcePayloadAccess::commit(charge->admission->lease,
+                                                 range.tile_bytes);
+    if (charge->admission->observation)
+      charge->admission->observation->change(0, 0, 0, range.tile_bytes, 0);
+  }
+  void discard(physical::Id id) noexcept {
+    auto*& data = pointers[id - range.first];
+    if (!data)
+      return;
+    ::operator delete(data, alignment);
+    data = nullptr;
+    charge->committed -= range.tile_bytes;
+    core_internal::ResourcePayloadAccess::withdraw(charge->admission->lease,
+                                                   range.tile_bytes);
+    if (charge->admission->observation)
+      charge->admission->observation->change(0, 0, 0, 0, range.tile_bytes);
+  }
+  ~PrivateTiles() {
+    // A partial admission or an aborted frame may still own unpublished tiles.
+    // The slice withdraws their remaining actual bytes at teardown.
+    for (auto* data : pointers)
+      if (data)
+        ::operator delete(data, alignment);
+  }
+};
+std::uint8_t* BlockMemory::private_tile(physical::Id id) const noexcept {
+  if (!private_tiles_ || !private_tiles_->range.contains(id))
+    return nullptr;
+  return private_tiles_->pointers[id - private_tiles_->range.first];
+}
+
 Result<NativeAllocations> prepare_native_allocations(
     const physical::Program& program,
     std::shared_ptr<gpu_internal::Device> device) try {
@@ -247,6 +296,7 @@ BlockMemory& BlockMemory::operator=(BlockMemory&& other) noexcept {
     BlockMemory replaced(std::move(other));
     reservation_.swap(replaced.reservation_);
     metadata_.swap(replaced.metadata_);
+    private_tiles_.swap(replaced.private_tiles_);
     tiles_.swap(replaced.tiles_);
     scratch_.swap(replaced.scratch_);
     device_tiles_.swap(replaced.device_tiles_);
@@ -261,7 +311,10 @@ Result<BlockMemory> BlockMemory::allocate(
     const NativeAllocations* native, ResourceAdmissionFailure* failure,
     std::uint64_t* allocation_count,
     std::shared_ptr<MemoryObservation> observation,
-    const ResourceVector<std::uint8_t>& cached) {
+    const ResourceVector<std::uint8_t>& cached,
+    HostOutputInitialization initialization,
+    std::optional<std::uint64_t> host_output_count, bool private_host_scratch,
+    PrivateHostRange private_outputs) {
   using Answer = Result<BlockMemory>;
   if (allocation_count)
     *allocation_count = 0;
@@ -280,20 +333,24 @@ Result<BlockMemory> BlockMemory::allocate(
   if ((reservation.outputs[1] || reservation.outputs[2]) && !native)
     return Answer({ErrorCode::BackendUnavailable,
                    "block output requires a native allocation"});
-  for (auto task : block.tasks) {
-    const auto& placement = program.placements[program.tasks[task].placement];
-    if ((placement.backend == physical::Backend::Gpu && !gpu_lanes) ||
-        (placement.domain != physical::Domain::Host && !native) ||
-        ((program.tasks[task].scratch[1] || program.tasks[task].scratch[2]) &&
-         !native))
-      return Answer({ErrorCode::BackendUnavailable,
-                     "block requires a native allocation"});
-  }
+  const bool prepared_host = host_output_count.has_value() && cached.empty();
   try {
     std::uint64_t allocations = 0;
-    for (auto task : block.tasks)
-      if (!add(program.tasks[task].writes.size(), &allocations))
-        return Answer(exhausted());
+    if (prepared_host) {
+      allocations = *host_output_count;
+    } else {
+      for (auto task : block.tasks) {
+        const auto& desc = program.tasks[task];
+        const auto& placement = program.placements[desc.placement];
+        if ((placement.backend == physical::Backend::Gpu && !gpu_lanes) ||
+            (placement.domain != physical::Domain::Host && !native) ||
+            ((desc.scratch[1] || desc.scratch[2]) && !native))
+          return Answer({ErrorCode::BackendUnavailable,
+                         "block requires a native allocation"});
+        if (!add(desc.writes.size(), &allocations))
+          return Answer(exhausted());
+      }
+    }
     auto scratch = reservation.scratch;
     if (!cached.empty() && !scratch[0][1] && !scratch[0][2]) {
       scratch[0] = {};
@@ -309,21 +366,23 @@ Result<BlockMemory> BlockMemory::allocate(
     }
     std::uint64_t private_allocations = 0;
     std::array<std::uint64_t, 3> domain_bytes{reservation.outputs[0], 0, 0};
-    for (auto task : block.tasks)
-      for (auto tile : program.tasks[task].writes) {
-        if (!cached.empty() && cached[task]) {
-          const auto& t = program.tiles[tile];
-          domain_bytes[0] -= (t.bytes + t.alignment - 1) & ~(t.alignment - 1);
-          --allocations;
-          continue;
+    if (!prepared_host) {
+      for (auto task : block.tasks)
+        for (auto tile : program.tasks[task].writes) {
+          if (!cached.empty() && cached[task]) {
+            const auto& t = program.tiles[tile];
+            domain_bytes[0] -= (t.bytes + t.alignment - 1) & ~(t.alignment - 1);
+            --allocations;
+            continue;
+          }
+          const auto domain = static_cast<unsigned>(program.tiles[tile].domain);
+          if (domain != 0 && (!native->tiles[tile] ||
+                              !add(native->tiles[tile], &domain_bytes[domain])))
+            return Answer(exhausted());
+          if (domain == 1 && !add(1, &private_allocations))
+            return Answer(exhausted());
         }
-        const auto domain = static_cast<unsigned>(program.tiles[tile].domain);
-        if (domain != 0 && (!native->tiles[tile] ||
-                            !add(native->tiles[tile], &domain_bytes[domain])))
-          return Answer(exhausted());
-        if (domain == 1 && !add(1, &private_allocations))
-          return Answer(exhausted());
-      }
+    }
     for (unsigned backend = 0; backend < 2; ++backend)
       for (unsigned domain : {0U, 1U, 2U}) {
         const auto bytes =
@@ -343,16 +402,32 @@ Result<BlockMemory> BlockMemory::allocate(
                   device = domain_bytes[1];
     const auto total_lanes = std::uint64_t{lanes} + gpu_lanes;
     using DeviceOwner = std::shared_ptr<gpu_internal::DeviceStorage>;
+    const auto device_owner_bytes = prepared_host ? 0 : sizeof(DeviceOwner);
+    std::uint64_t private_metadata = 0, private_bytes = 0;
+    if (private_outputs.count) {
+      if (!prepared_host || private_outputs.count > allocations ||
+          private_outputs.first > program.tiles.size() ||
+          private_outputs.count >
+              program.tiles.size() - private_outputs.first ||
+          !multiply(private_outputs.count, sizeof(std::uint8_t*),
+                    &private_metadata) ||
+          !add(sizeof(PrivateTiles) + sizeof(Slice), &private_metadata) ||
+          !multiply(private_outputs.count, private_outputs.tile_bytes,
+                    &private_bytes))
+        return Answer(exhausted());
+    }
+    const auto ordinary = allocations - private_outputs.count;
     if (!add(domain_bytes[1], &payload) || !add(domain_bytes[2], &payload) ||
         !add(domain_bytes[2], &host) || !add(domain_bytes[2], &device) ||
-        !multiply(allocations, sizeof(Slice), &metadata) ||
-        !multiply(allocations - private_allocations, sizeof(CpuStorage),
+        !multiply(ordinary, sizeof(Slice), &metadata) ||
+        !add(private_metadata, &metadata) ||
+        !multiply(ordinary - private_allocations, sizeof(CpuStorage),
                   &cpu_metadata) ||
         !add(cpu_metadata, &metadata) ||
         !multiply(program.tiles.size(),
-                  sizeof(MutableBuffer) + sizeof(DeviceOwner), &directory) ||
+                  sizeof(MutableBuffer) + device_owner_bytes, &directory) ||
         !multiply(total_lanes,
-                  sizeof(std::array<MutableBuffer, 3>) + sizeof(DeviceOwner),
+                  sizeof(std::array<MutableBuffer, 3>) + device_owner_bytes,
                   &scratch_directory) ||
         !add(scratch_directory, &directory) ||
         !add(sizeof(Slice), &directory) || !add(directory, &metadata) ||
@@ -398,8 +473,29 @@ Result<BlockMemory> BlockMemory::allocate(
     };
     resize_directory(result.tiles_, program.tiles.size());
     resize_directory(result.scratch_, total_lanes);
-    resize_directory(result.device_tiles_, program.tiles.size());
-    resize_directory(result.device_scratch_, total_lanes);
+    if (!prepared_host) {
+      resize_directory(result.device_tiles_, program.tiles.size());
+      resize_directory(result.device_scratch_, total_lanes);
+    }
+    if (private_outputs.count) {
+      auto group_capacity = storage_capacity(private_bytes, private_metadata);
+      group_capacity[ResourceKind::Entries] = private_outputs.count;
+      auto owner = admission->take(group_capacity);
+      if (!owner.ok())
+        return Answer(owner.status());
+      auto group = std::make_shared<PrivateTiles>();
+      group->charge = std::static_pointer_cast<Slice>(owner.take_value());
+      group->charge->committed_metadata += sizeof(PrivateTiles);
+      core_internal::ResourceMetadataAccess::commit(admission->lease,
+                                                    sizeof(PrivateTiles));
+      group->range = private_outputs;
+      group->pointers.resize(private_outputs.count);
+      const auto bytes =
+          group->pointers.capacity() * sizeof(group->pointers[0]);
+      group->charge->committed_metadata += bytes;
+      core_internal::ResourceMetadataAccess::commit(admission->lease, bytes);
+      result.private_tiles_ = std::move(group);
+    }
     auto allocator = budget.allocator();
     auto host_reservation = [admission](std::uint64_t bytes) {
       if (bytes > UINT64_MAX - sizeof(CpuStorage) - sizeof(Slice))
@@ -418,7 +514,7 @@ Result<BlockMemory> BlockMemory::allocate(
       auto slice = std::static_pointer_cast<Slice>(owner);
       slice->committed += bytes;
       slice->committed_metadata += metadata;
-      if (slice->admission->observation)
+      if (bytes && slice->admission->observation)
         slice->admission->observation->change(slice->domain, 0, 0, bytes, 0);
       core_internal::ResourcePayloadAccess::commit(slice->admission->lease,
                                                    bytes);
@@ -497,6 +593,17 @@ Result<BlockMemory> BlockMemory::allocate(
         if (!cached.empty() && cached[task])
           continue;
         const auto& tile = program.tiles[id];
+        if (private_outputs.contains(id)) {
+          if (tile.bytes != private_outputs.tile_bytes ||
+              tile.domain != physical::Domain::Host ||
+              tile.alignment > host_page_alignment())
+            return Answer({ErrorCode::InvalidArgument,
+                           "invalid private Host output range"});
+          result.private_tiles_->allocate(id);
+          if (allocation_count)
+            ++*allocation_count;
+          continue;
+        }
         if (tile.domain == physical::Domain::Device) {
           auto storage = allocate_private(tile.bytes, native->tiles[id]);
           if (!storage.ok())
@@ -510,9 +617,19 @@ Result<BlockMemory> BlockMemory::allocate(
             tile.domain != physical::Domain::Device
                 ? std::max<std::uint64_t>(tile.alignment, host_page_alignment())
                 : tile.alignment;
-        auto storage = allocate(tile.bytes, alignment,
-                                tile.domain == physical::Domain::Shared,
-                                native ? native->tiles[id] : 0, dense_host);
+        const auto& writer = program.tasks[task];
+        const bool defer =
+            initialization != HostOutputInitialization::Eager &&
+            (full_host_copy(program, writer) ||
+             worker_zeroes_output(initialization, writer.kind,
+                                  program.placements[writer.placement],
+                                  tile.domain, tile.bytes));
+        auto storage =
+            defer ? data_internal::PrivateHostOutput::allocate(
+                        allocator, tile.bytes, alignment, dense_host)
+                  : allocate(tile.bytes, alignment,
+                             tile.domain == physical::Domain::Shared,
+                             native ? native->tiles[id] : 0, dense_host);
         if (!storage.ok())
           return Answer(storage.status());
         result.tiles_[id] = storage.take_value();
@@ -541,9 +658,13 @@ Result<BlockMemory> BlockMemory::allocate(
             scratch_bytes % large_page == 0 &&
             reservation.outputs[0] >= scratch_bytes / 2 + scratch_bytes % 2;
         auto storage =
-            allocate(scratch_bytes, 1, domain == 2,
-                     native ? native->scratch[block_id][backend][domain] : 0,
-                     dense_host && !page_scratch);
+            private_host_scratch && backend == 0 && domain == 0
+                ? data_internal::PrivateHostScratch::allocate_dense(
+                      allocator, scratch_bytes)
+                : allocate(
+                      scratch_bytes, 1, domain == 2,
+                      native ? native->scratch[block_id][backend][domain] : 0,
+                      dense_host && !page_scratch);
         if (!storage.ok())
           return Answer(storage.status());
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -572,6 +693,8 @@ std::shared_ptr<const CpuStorage> BlockMemory::publish(physical::Id id) {
 }
 std::shared_ptr<const gpu_internal::DeviceStorage> BlockMemory::publish_device(
     physical::Id id) {
+  if (device_tiles_.empty() && id < tiles_.size())
+    return {};
   auto storage = std::move(device_tiles_.at(id));
   if (storage)
     storage->seal();
@@ -583,10 +706,16 @@ std::shared_ptr<const CpuStorage> BlockMemory::unpublished(
 }
 std::shared_ptr<const gpu_internal::DeviceStorage>
 BlockMemory::unpublished_device(physical::Id id) const {
-  return device_tiles_.at(id);
+  return device_tiles_.empty() && id < tiles_.size() ? nullptr
+                                                     : device_tiles_.at(id);
 }
 void BlockMemory::discard(physical::Id id) {
+  if (private_tiles_ && private_tiles_->range.contains(id)) {
+    private_tiles_->discard(id);
+    return;
+  }
   tiles_.at(id) = {};
-  device_tiles_.at(id).reset();
+  if (!device_tiles_.empty())
+    device_tiles_.at(id).reset();
 }
 }  // namespace ps::execution_internal

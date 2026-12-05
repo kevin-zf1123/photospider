@@ -137,4 +137,6 @@ struct Filter final : Program {
 std::uint64_t gaussian_coefficient(generation::Math&, double, std::uint64_t);
 OperationDefinition make_filter(const std::string&, Kind, Profile);
 OperationDefinition make_coefficients(const std::string&, Profile);
+OperationDefinition make_gaussian_filter_fast();
+OperationDefinition make_gaussian_coefficients_fast();
 }  // namespace ps::plugin_internal::filter

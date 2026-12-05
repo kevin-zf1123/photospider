@@ -222,6 +222,7 @@ class PHOTOSPIDER_API WeakResultRef final {
 
  private:
   friend class ResultRef;
+  friend class execution_internal::ResultWindowAccess;
   std::weak_ptr<ResultRef::Impl> impl_;
   std::weak_ptr<const ResultRef::Capture> captured_;
   bool captured_view_ = false;
@@ -530,6 +531,7 @@ class PHOTOSPIDER_API ResultBuilder final {
 
  private:
   friend class data_internal::ResultIdentity;
+  friend class data_internal::PreparedResultMember;
   friend class data_internal::ResultDeviceAccess;
   static Result<ResultBuilder> start_reserved(
       data_internal::ResultIdentity identity, ResourceBudget budget,

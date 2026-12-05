@@ -13,6 +13,7 @@ set(ps_data_sources
   src/lib/data/region_runs.cpp
   src/lib/data/resource_set.cpp
   src/lib/data/resource_storage.cpp
+  src/lib/data/prepared_result_member.cpp
   src/lib/data/result.cpp
   src/lib/data/result_builder.cpp
   src/lib/data/result_capture.cpp

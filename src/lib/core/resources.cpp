@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "core/resource_state.hpp"
+#include "core/work_credits.hpp"
 #include "photospider/core/checked_math.hpp"
 #include "photospider/core/resource_allocator.hpp"
 #include "photospider/core/status_helpers.hpp"
@@ -277,6 +278,11 @@ std::uint64_t ResourceBudget::lease_metadata_bytes() noexcept {
 }
 Result<ResourceLease> ResourceBudget::reserve(
     ResourceCapacity capacity, ResourceAdmissionFailure* rejection) const {
+  return reserve_impl(capacity, rejection, false);
+}
+Result<ResourceLease> ResourceBudget::reserve_impl(
+    ResourceCapacity capacity, ResourceAdmissionFailure* rejection,
+    bool optional) const {
   if (rejection) {
     *rejection = {};
     rejection->requested = capacity;
@@ -287,6 +293,10 @@ Result<ResourceLease> ResourceBudget::reserve(
         ErrorCode::InvalidArgument, "inconsistent resource reservation"));
   }
   const auto failure = [&] {
+    if (optional)
+      return Result<ResourceLease>(Status{ErrorCode::ResourceExhausted,
+                                          {},
+                                          FailureReason::CapacityLimit});
     resource_internal::metadata_failure(*this, ErrorCode::ResourceExhausted);
     return Result<ResourceLease>(core_internal::capacity_exhausted());
   };
@@ -298,6 +308,8 @@ Result<ResourceLease> ResourceBudget::reserve(
   capacity[ResourceKind::Metadata] += overhead;
   std::unique_lock<std::mutex> lock(impl_->mutex);
   const auto describe_rejection = [&] {
+    if (optional)
+      return;
     ResourceAdmissionFailure detail;
     detail.requested = capacity;
     for (std::size_t i = 0; i < capacity.values.size(); ++i) {
@@ -313,6 +325,8 @@ Result<ResourceLease> ResourceBudget::reserve(
     core_internal::ResourceAdmissionScope::record(*this, detail);
   };
   if (!impl_->fits(capacity)) {
+    if (optional)
+      return failure();
     lock.unlock();
     impl_->reclaim(capacity);
     lock.lock();
@@ -445,6 +459,104 @@ Status ResourceBudget::consume(ResourceWork work) const {
   try_consume(work, result);
   return result;
 }
+std::uint64_t ResourceBudget::Impl::recall_work_locked() noexcept {
+  if (!work_groups)
+    return work_upper.load(std::memory_order_relaxed);
+  for (auto* group = work_groups; group; group = group->next_)
+    group->recall_locked();
+  // Order the multi-lane cut with direct root admissions, including when
+  // no unused balance was returned. Later successful root CASes acquire it.
+  return work_upper.fetch_add(0, std::memory_order_release);
+}
+bool ResourceBudget::Impl::admit_exact_locked(std::uint64_t amount) noexcept {
+  if (admit_work(amount))
+    return true;
+  recall_work_locked();
+  return admit_work(amount);
+}
+core_internal::WorkCredits::WorkCredits(const ResourceBudget& root,
+                                        ResourceLease lease, std::size_t count)
+    : root_(root),
+      metadata_(std::move(lease)),
+      count_(count),
+      lanes_(std::make_unique<WorkBalance[]>(count)) {
+  ResourceMetadataAccess::commit(metadata_,
+                                 sizeof(*this) + count_ * sizeof(WorkBalance));
+  std::lock_guard<std::mutex> lock(root_.impl_->mutex);
+  next_ = root_.impl_->work_groups;
+  root_.impl_->work_groups = this;
+}
+Result<std::unique_ptr<core_internal::WorkCredits>>
+core_internal::WorkCredits::create(const ResourceBudget& root,
+                                   std::size_t lanes, bool optional) {
+  using Answer = Result<std::unique_ptr<WorkCredits>>;
+  std::uint64_t bytes;
+  if (!lanes || !checked_multiply_add(lanes, sizeof(WorkBalance),
+                                      sizeof(WorkCredits), &bytes, SIZE_MAX))
+    return Answer(
+        Status{ErrorCode::InvalidArgument, "invalid work credit lane count"});
+  auto lease = root.reserve_impl(ResourceCapacity::host(bytes, bytes), nullptr,
+                                 optional);
+  if (!lease.ok())
+    return Answer(lease.status());
+  try {
+    return Answer(std::unique_ptr<WorkCredits>(
+        new WorkCredits(root, lease.take_value(), lanes)));
+  } catch (const std::bad_alloc&) {
+    if (optional)
+      return Answer(Status{ErrorCode::ResourceExhausted,
+                           {},
+                           FailureReason::CapacityLimit});
+    return Answer(capacity_exhausted());
+  }
+}
+void core_internal::WorkCredits::recall_locked() noexcept {
+  std::uint64_t unused = 0;
+  for (std::size_t i = 0; i < count_; ++i)
+    unused += lanes_[i].remaining_.exchange(0, std::memory_order_relaxed);
+  outstanding_ -= unused;
+  if (unused)
+    root_.impl_->work_upper.fetch_sub(unused, std::memory_order_relaxed);
+}
+core_internal::WorkCredits::~WorkCredits() {
+  auto& root = *root_.impl_;
+  std::lock_guard<std::mutex> lock(root.mutex);
+  recall_locked();
+  auto** link = &root.work_groups;
+  while (*link != this)
+    link = &(*link)->next_;
+  *link = next_;
+}
+bool core_internal::WorkCredits::refill(std::size_t lane, std::uint64_t amount,
+                                        std::uint64_t run_remaining) noexcept {
+  auto& root = *root_.impl_;
+  std::lock_guard<std::mutex> lock(root.mutex);
+  if (!can_add(outstanding_, amount, run_remaining)) {
+    recall_locked();
+    if (!can_add(outstanding_, amount, run_remaining))
+      return false;
+  }
+  constexpr std::uint64_t chunk = 1 << 18;
+  const auto root_room = root.limits.maximum_work -
+                         root.work_upper.load(std::memory_order_relaxed);
+  auto grant = std::min(
+      {run_remaining - outstanding_, root_room, std::max(chunk, amount)});
+  if (grant < amount || !root.admit_work(grant)) {
+    grant = amount;
+    if (!root.admit_exact_locked(amount))
+      return false;
+  }
+  // The triggering request is already paid. Only its surplus is available
+  // to a racing helper. Root statistics and competing refills hold this lock.
+  outstanding_ += grant;
+  lanes_[lane].remaining_.fetch_add(grant - amount, std::memory_order_release);
+  return true;
+}
+std::uint64_t core_internal::WorkCredits::fold() noexcept {
+  std::lock_guard<std::mutex> lock(root_.impl_->mutex);
+  recall_locked();
+  return std::exchange(outstanding_, 0);
+}
 bool ResourceBudget::try_consume(ResourceWork work, Status& failure) const {
   auto failed = [&](bool work_limit) {
     resource_internal::metadata_failure(*this, ErrorCode::ResourceExhausted);
@@ -457,20 +569,30 @@ bool ResourceBudget::try_consume(ResourceWork work, Status& failure) const {
                                       : "managed resource stages exhausted");
     return false;
   };
-  if (!work.stages)
-    return impl_->admit_work(work.work) || failed(true);
+  if (!work.stages) {
+    if (impl_->admit_work(work.work))
+      return true;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->admit_exact_locked(work.work) || failed(true);
+  }
   std::lock_guard<std::mutex> lock(impl_->mutex);
   auto& issued = impl_->stats.issued;
   const auto& limit = impl_->limits;
-  const bool work_limit = !core_internal::can_add(
-      work.work, impl_->issued_work.load(std::memory_order_relaxed),
-      limit.maximum_work);
-  if (work_limit ||
-      !core_internal::can_add(work.stages, issued.stages, limit.maximum_stages))
-    return failed(work_limit);
+  if (!core_internal::can_add(work.stages, issued.stages,
+                              limit.maximum_stages)) {
+    const auto insufficient_work = [&] {
+      return !core_internal::can_add(
+          work.work, impl_->work_upper.load(std::memory_order_relaxed),
+          limit.maximum_work);
+    };
+    if (!insufficient_work())
+      return failed(false);
+    const auto used = impl_->recall_work_locked();
+    return failed(!core_internal::can_add(work.work, used, limit.maximum_work));
+  }
   // All other dimensions are locked and validated. After this CAS no failure
   // or throwing operation occurs before committing their counters.
-  if (!impl_->admit_work(work.work))
+  if (!impl_->admit_exact_locked(work.work))
     return failed(true);
   issued.stages += work.stages;
   return true;
@@ -488,7 +610,7 @@ ResourceCapacity ResourceBudget::available_capacity() const {
 ResourceStatistics ResourceBudget::statistics() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   auto result = impl_->stats;
-  result.issued.work = impl_->issued_work.load(std::memory_order_relaxed);
+  result.issued.work = impl_->recall_work_locked();
   return result;
 }
 }  // namespace ps

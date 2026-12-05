@@ -5,6 +5,15 @@
 #include <mutex>
 #include <utility>
 namespace ps::executor_sdk {
+namespace {
+thread_local bool coordinator_thread = false;
+}
+bool on_coordinator_thread() noexcept {
+  return coordinator_thread;
+}
+void mark_coordinator_thread() noexcept {
+  coordinator_thread = true;
+}
 class ThreadJoiner final {
  public:
   ThreadJoiner() : worker_([this] { run(); }) {}

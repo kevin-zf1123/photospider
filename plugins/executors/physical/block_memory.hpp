@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "photospider/compiler/physical_program.hpp"
@@ -36,6 +37,38 @@ Result<NativeAllocations> prepare_native_allocations(
     const physical::Program& program,
     std::shared_ptr<gpu_internal::Device> device);
 
+enum class HostOutputInitialization { Eager, FullCopy, Worker, SmallTiles };
+
+// Amortize initialization on the worker for ordinary heap-backed tiles.
+// Larger allocations can use lazily zeroed VM mappings and keep that policy.
+inline bool worker_zeroes_output(HostOutputInitialization policy,
+                                 physical::TaskKind kind,
+                                 const physical::Placement& placement,
+                                 physical::Domain domain,
+                                 std::uint64_t bytes) noexcept {
+  constexpr std::uint64_t ordinary_tile = 16 * 1024;
+  const bool worker_size = (policy == HostOutputInitialization::Worker &&
+                            bytes >= ordinary_tile && bytes < 1024 * 1024) ||
+                           (policy == HostOutputInitialization::SmallTiles &&
+                            bytes >= 256 && bytes < ordinary_tile);
+  return worker_size && kind == physical::TaskKind::Kernel &&
+         placement.backend == physical::Backend::Cpu &&
+         placement.domain == physical::Domain::Host &&
+         domain == physical::Domain::Host;
+}
+
+// Prepared interval of single-block Host intermediates with equal byte sizes.
+// Each tile has separate page-aligned backing. No tile may be exported, cached
+// or transferred to another block. CPU readers borrow through task completion.
+struct PrivateHostRange {
+  physical::Id first = 0;
+  std::size_t count = 0;
+  std::uint64_t tile_bytes = 0;
+  bool contains(physical::Id id) const noexcept {
+    return id >= first && id - first < count;
+  }
+};
+
 /** @brief Exclusive allocations admitted before one block can issue work.
  * Inputs/arguments borrow their existing owners and do not allocate here.
  * Each output tile has separate aligned storage. Scratch is one reusable
@@ -53,6 +86,11 @@ class BlockMemory final {
   /** @brief Reserve the entire block before allocating any payload.
    * Requires validated physical tables. Unsupported domains are rejected;
    * this function never changes a placement or inserts a transfer.
+   * A prepared Host-only block may supply its exact output count. This
+   * certificate requires exclusively CPU/Host placements and Host storage
+   * for all outputs and scratch. Cache hits use the ordinary admission path.
+   * Private Host scratch requires a single certified CPU invocation which
+   * initializes every scratch byte it reads. Outputs keep their normal policy.
    * Failure returns every reservation and publishes no mutable pointers.
    */
   static Result<BlockMemory> allocate(
@@ -62,13 +100,26 @@ class BlockMemory final {
       ResourceAdmissionFailure* failure = nullptr,
       std::uint64_t* allocation_count = nullptr,
       std::shared_ptr<MemoryObservation> observation = {},
-      const ResourceVector<std::uint8_t>& cached = {});
+      const ResourceVector<std::uint8_t>& cached = {},
+      HostOutputInitialization initialization = HostOutputInitialization::Eager,
+      std::optional<std::uint64_t> host_output_count = std::nullopt,
+      bool private_host_scratch = false, PrivateHostRange private_outputs = {});
+  std::uint8_t* private_tile(physical::Id id) const noexcept;
+  std::uint8_t* host_output(physical::Id id) {
+    if (auto* data = private_tile(id))
+      return data;
+    return tile(id).data();
+  }
   MutableBuffer& tile(physical::Id id) { return tiles_.at(id); }
   gpu_internal::DeviceStorage* device_tile(physical::Id id) {
-    return device_tiles_.at(id).get();
+    return device_tiles_.empty() && id < tiles_.size()
+               ? nullptr
+               : device_tiles_.at(id).get();
   }
   gpu_internal::DeviceStorage* device_scratch(std::uint32_t lane) {
-    return device_scratch_.at(lane).get();
+    return device_scratch_.empty() && lane < scratch_.size()
+               ? nullptr
+               : device_scratch_.at(lane).get();
   }
   MutableBuffer& scratch(std::uint32_t lane,
                          physical::Domain domain = physical::Domain::Host) {
@@ -98,6 +149,8 @@ class BlockMemory final {
   // Reservation closes after vectors, scratch and local output owners retire.
   // Exported storage slices retain their own post-block charges.
   std::shared_ptr<void> reservation_, metadata_;
+  struct PrivateTiles;
+  std::shared_ptr<PrivateTiles> private_tiles_;
   std::vector<MutableBuffer> tiles_;
   std::vector<std::array<MutableBuffer, 3>> scratch_;
   std::vector<std::shared_ptr<gpu_internal::DeviceStorage>> device_tiles_;

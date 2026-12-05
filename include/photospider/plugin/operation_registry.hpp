@@ -20,6 +20,9 @@
 #include "photospider/plugin/operation_program.hpp"
 
 namespace ps {
+namespace plugin_internal {
+class KernelPreparationWorkspace;
+}
 
 /** @brief Closed source-parameter type vocabulary published by an operation. */
 enum class OperationParameterType : std::uint32_t {
@@ -329,6 +332,7 @@ class PHOTOSPIDER_API PreparedOperation final {
 
  private:
   friend class OperationRegistry;
+  friend class plugin_internal::KernelPreparationWorkspace;
   struct Impl;
   explicit PreparedOperation(std::shared_ptr<const Impl> impl);
   std::shared_ptr<const Impl> impl_;

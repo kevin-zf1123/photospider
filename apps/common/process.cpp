@@ -87,12 +87,17 @@ int run_cli(int argc, char** argv, int (*driver)(int, char**, Diagnostics*)) {
 #if defined(_WIN32)
   auto prior = std::signal(SIGINT, on_signal);
 #else
-  struct sigaction action{}, prior{};
+  struct sigaction action{}, prior{}, prior_term{};
   action.sa_handler = on_signal;
   sigemptyset(&action.sa_mask);
   // Blocking file operations must return on SIGINT instead of restarting.
   if (sigaction(SIGINT, &action, &prior) != 0) {
     diagnostics.event("error", "PS-SIGNAL", "cannot install SIGINT handler");
+    return 3;
+  }
+  if (sigaction(SIGTERM, &action, &prior_term) != 0) {
+    sigaction(SIGINT, &prior, nullptr);
+    diagnostics.event("error", "PS-SIGNAL", "cannot install SIGTERM handler");
     return 3;
   }
 #endif
@@ -103,7 +108,7 @@ int run_cli(int argc, char** argv, int (*driver)(int, char**, Diagnostics*)) {
 #if defined(_WIN32)
     void (*handler)(int);
 #else
-    struct sigaction handler;
+    struct sigaction handler, term_handler;
 #endif
 #if defined(SIGPIPE)
     void (*pipe_handler)(int);
@@ -113,12 +118,17 @@ int run_cli(int argc, char** argv, int (*driver)(int, char**, Diagnostics*)) {
       std::signal(SIGINT, handler);
 #else
       sigaction(SIGINT, &handler, nullptr);
+      sigaction(SIGTERM, &term_handler, nullptr);
 #endif
 #if defined(SIGPIPE)
       std::signal(SIGPIPE, pipe_handler);
 #endif
     }
   } restore{prior
+#if !defined(_WIN32)
+            ,
+            prior_term
+#endif
 #if defined(SIGPIPE)
             ,
             prior_pipe

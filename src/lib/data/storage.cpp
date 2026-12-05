@@ -18,6 +18,8 @@
 #include <unistd.h>
 #endif
 
+#include "data/private_host_output.hpp"
+#include "data/private_host_scratch.hpp"
 #include "photospider/core/checked_math.hpp"
 #include "photospider/core/resource_allocator.hpp"
 
@@ -307,9 +309,29 @@ Result<MutableBuffer> BufferAllocator::allocate_aligned_impl(
       size, std::max<std::uint64_t>(alignment, alignof(std::max_align_t)),
       dense_host);
 }
-Result<MutableBuffer> BufferAllocator::allocate_impl(std::uint64_t size,
-                                                     std::uint64_t alignment,
-                                                     bool dense_host) const {
+Result<MutableBuffer> data_internal::PrivateHostOutput::allocate(
+    const BufferAllocator& allocator, std::uint64_t size,
+    std::uint64_t alignment, bool dense) {
+  if (allocator.native_allocate_ || !alignment ||
+      (alignment & (alignment - 1)) || alignment > SIZE_MAX)
+    return Result<MutableBuffer>(
+        {ErrorCode::InvalidArgument, "invalid private Host output allocation"});
+  return allocator.allocate_impl(
+      size, std::max<std::uint64_t>(alignment, host_page_alignment()), dense,
+      BufferAllocator::HostAllocationMode::OverwrittenOutput);
+}
+Result<MutableBuffer> data_internal::PrivateHostScratch::allocate_dense(
+    const BufferAllocator& allocator, std::uint64_t bytes) {
+  if (allocator.native_allocate_)
+    return Result<MutableBuffer>({ErrorCode::InvalidArgument,
+                                  "private scratch requires a Host allocator"});
+  return allocator.allocate_impl(
+      bytes, alignof(std::max_align_t), false,
+      BufferAllocator::HostAllocationMode::PrivateScratchHeap);
+}
+Result<MutableBuffer> BufferAllocator::allocate_impl(
+    std::uint64_t size, std::uint64_t alignment, bool dense_host,
+    HostAllocationMode mode) const {
   const auto reject = [&](Status status) {
     if (failure_) {
       try {
@@ -365,7 +387,10 @@ Result<MutableBuffer> BufferAllocator::allocate_impl(std::uint64_t size,
     result.storage_->domain_ = domain_;
     result.storage_->allocation_scope_ = allocation_scope_;
     result.storage_->requested_lease_ = std::move(requested_lease);
-    const auto mapping = map_zeroed_cpu_pages(size, alignment, dense_host);
+    const auto mapping =
+        mode == HostAllocationMode::PrivateScratchHeap
+            ? CpuMapping{}
+            : map_zeroed_cpu_pages(size, alignment, dense_host);
     if (mapping.data) {
       result.storage_->allocated_ = {
           mapping.data, CpuStorage::AlignedDelete{mapping.bytes | 1}};
@@ -377,7 +402,7 @@ Result<MutableBuffer> BufferAllocator::allocate_impl(std::uint64_t size,
           CpuStorage::AlignedDelete{static_cast<std::size_t>(alignment)}};
     }
     advise_large_cpu_pages(result.storage_->allocated_.get(), size);
-    if (!mapping.data)
+    if (!mapping.data && mode == HostAllocationMode::Zeroed)
       std::fill_n(result.storage_->allocated_.get(),
                   static_cast<std::size_t>(size), std::uint8_t{0});
     result.storage_->capacity_ = size;

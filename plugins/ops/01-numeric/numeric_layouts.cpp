@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -144,10 +145,61 @@ void linear_boxes(const std::vector<std::uint64_t>& shape, unsigned axis,
     linear_boxes(shape, axis + 1, 0, end % chunk, dimensions, emit);
   }
 }
+struct TileRectangle {
+  TileIndex first_row, last_row, first_column, last_column;
+};
+// Every output row maps to the same source-column interval when the output
+// width is an integral multiple of the source width and the interval fits in
+// one source row. Successive source rows at most one tile height apart visit
+// every tile row between the endpoints, even when they skip individual rows.
+std::optional<TileRectangle> reshape_read_rectangle(
+    const LayoutMetadata& description, const Region& output,
+    const TileGrid& input) {
+  if (input.rank() != 2 || input.height_axis() != 0 ||
+      input.width_axis() != 1 || input.batch_axis_mask() ||
+      description.output.shape.size() != 2 || output.rank() != 2 ||
+      output.empty())
+    return std::nullopt;
+  const auto source_width = input.shape()[1];
+  const auto target_width = description.output.shape[1];
+  const auto step = target_width / source_width;
+  if (target_width % source_width || !step || step > input.tile_extent())
+    return std::nullopt;
+  const auto& rows = output.dimensions()[0];
+  const auto& columns = output.dimensions()[1];
+  const auto x = columns.offset % source_width;
+  if (columns.extent > source_width - x)
+    return std::nullopt;
+  const auto y = rows.offset * step + columns.offset / source_width;
+  const auto last_y = y + (rows.extent - 1) * step;
+  return TileRectangle{y / input.tile_extent(), last_y / input.tile_extent(),
+                       x / input.tile_extent(),
+                       (x + columns.extent - 1) / input.tile_extent()};
+}
 Result<std::vector<TileIndex>> source_tiles(
     LayoutKind kind, const LayoutMetadata& description, const Region& output,
     const TileGrid& input, const ResourceBudget& budget,
     std::size_t maximum_tiles = SIZE_MAX) try {
+  // Import can use the declared read count to bound the exact rectangle.
+  // Lowering enumerates against its caller's work and record limits below.
+  if (kind == LayoutKind::Reshape && maximum_tiles != SIZE_MAX) {
+    const auto box = reshape_read_rectangle(description, output, input);
+    if (box) {
+      const auto count = (box->last_row - box->first_row + 1) *
+                         (box->last_column - box->first_column + 1);
+      if (count <= maximum_tiles) {
+        auto work = budget.consume({1 + count});
+        if (!work.ok())
+          return Result<std::vector<TileIndex>>(work);
+        std::vector<TileIndex> result;
+        result.reserve(count);
+        for (auto row = box->first_row; row <= box->last_row; ++row)
+          for (auto col = box->first_column; col <= box->last_column; ++col)
+            result.push_back(row * input.tile_columns() + col);
+        return Result<std::vector<TileIndex>>(std::move(result));
+      }
+    }
+  }
   std::set<TileIndex> tiles;
   const auto emit = [&](const Region& region) {
     auto charge = budget.consume({1});

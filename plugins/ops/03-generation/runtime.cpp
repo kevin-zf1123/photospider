@@ -1,12 +1,16 @@
 #include "03-generation/runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "photospider/data/tile_region_dimensions.hpp"
+#include "photospider/plugin/preparation_reuse.hpp"
 
 namespace ps::plugin_internal::generation {
 ResultTensorSpec member(const char* key, ElementType type,
@@ -95,14 +99,11 @@ namespace {
 constexpr const char* kSymbol = "generation";
 constexpr const char* kContract = "generation-unchecked-v1";
 using Address = std::tuple<unsigned, unsigned, TileIndex>;
-std::vector<Address> reads(const Program& program, unsigned port,
-                           unsigned member, const Region& output,
+std::vector<Address> reads(const Program& program,
+                           const std::vector<ReadRegion>& support,
                            std::uint64_t extent, const ResourceBudget& budget,
-                           std::uint64_t maximum_records,
-                           const std::vector<unsigned>* ports = nullptr) {
+                           std::uint64_t maximum_records) {
   std::set<Address> selected;
-  const auto support = ports ? program.collective_support(*ports)
-                             : program.member_support(port, member, output);
   for (const auto& region : support) {
     const auto grid = take(TileGrid::from_schema(
         *program.inputs[region.port].result_schema, extent, region.member));
@@ -117,6 +118,102 @@ std::vector<Address> reads(const Program& program, unsigned port,
     }
   }
   return {selected.begin(), selected.end()};
+}
+bool matches_grid_region(const KernelView& view, const TileGrid& grid) {
+  // Use the grid's canonical error for an invalid operation-supplied index.
+  if (view.tile_index >= grid.tile_count())
+    throw grid.region(view.tile_index).status();
+  if (view.layout.rank != grid.rank())
+    return false;
+  std::array<RegionDimension, 8> dimensions;
+  data_internal::tile_region_dimensions(grid, view.tile_index,
+                                        dimensions.data());
+  for (unsigned i = 0; i < grid.rank(); ++i)
+    if (view.layout.origin[i] != dimensions[i].offset ||
+        view.layout.shape[i] != dimensions[i].extent)
+      return false;
+  return true;
+}
+// A nonempty support rectangle equal to one validated tile selects that tile
+// alone. For small ordered signatures this proves the same union without a
+// temporary TileSet. The caller still verifies each ID and layout against
+// its input grid before constructing the unchecked kernel.
+bool exact_read_tiles(const std::vector<ReadRegion>& support,
+                      const std::vector<KernelView>& views) {
+  if (support.size() != views.size() || views.size() > 8)
+    return false;
+  Address previous{};
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    const auto& view = views[i];
+    const auto& region = support[i];
+    const Address current{view.port, view.member, view.tile_index};
+    if (region.port != view.port || region.member != view.member ||
+        region.region.empty() ||
+        !fixed_tensor::matches_region(view.layout, region.region) ||
+        (i && current <= previous))
+      return false;
+    previous = current;
+  }
+  return true;
+}
+const Kernel* previous_singleton_binding(const Program& state,
+                                         const KernelPreparation& query) {
+  if (!state.reads_singletons_by_slot || query.writes.size() != 1 ||
+      query.writes[0].port != 0 || query.writes[0].member != 0 ||
+      query.reads.size() != state.inputs.size())
+    return nullptr;
+  for (unsigned i = 0; i < query.reads.size(); ++i) {
+    const auto& read = query.reads[i];
+    if (state.inputs[i].result_schema->tensors.size() != 1 || read.port != i ||
+        read.member != 0 || read.domain != physical::Domain::Host)
+      return nullptr;
+  }
+  static const char family = 0;
+  return static_cast<const Kernel*>(previous_cpu_binding(query, &family));
+}
+// With one read per input, a nonempty support rectangle contained in that
+// read's canonical grid tile selects exactly the declared tile. Support can
+// list ports in a different order from the physical task.
+bool singleton_support_is_covered(const Program& state,
+                                  const KernelPreparation& query,
+                                  const std::vector<ReadRegion>& support,
+                                  const Kernel* previous) {
+  std::array<bool, 16> seen{};
+  if (!state.reads_singletons_by_slot || support.empty() ||
+      support.size() > seen.size() || support.size() != query.reads.size() ||
+      support.size() != state.inputs.size())
+    return false;
+  for (const auto& part : support) {
+    if (part.port >= support.size() || seen[part.port] || part.member != 0)
+      return false;
+    const auto& view = query.reads[part.port];
+    if (view.port != part.port || view.member != part.member ||
+        part.region.empty())
+      return false;
+    // A retained singleton has one immutable grid per input port. Always use
+    // the current task's tile index and support rectangle with that grid.
+    const auto grid =
+        previous
+            ? Result<TileGrid>(previous->groups[part.port].grid)
+            : preparation_grid(query, state.inputs[part.port].result_schema, 0);
+    const auto& dims = part.region.dimensions();
+    if (!grid.ok() || view.tile_index >= grid.value().tile_count() ||
+        dims.size() != grid.value().rank())
+      return false;
+    std::array<RegionDimension, 8> tile;
+    data_internal::tile_region_dimensions(grid.value(), view.tile_index,
+                                          tile.data());
+    for (std::size_t axis = 0; axis < dims.size(); ++axis) {
+      if (dims[axis].offset < tile[axis].offset)
+        return false;
+      const auto offset = dims[axis].offset - tile[axis].offset;
+      if (offset >= tile[axis].extent ||
+          dims[axis].extent > tile[axis].extent - offset)
+        return false;
+    }
+    seen[part.port] = true;
+  }
+  return true;
 }
 template <class Function>
 void each_write(const Program& program, std::uint64_t extent,
@@ -167,11 +264,11 @@ Result<OperationProgram> lower(const OperationLowering& query) {
       }
       const auto task = take(builder.add_task(
           kSymbol, kContract, {}, {state.task_scratch(port, region), 0, 0}));
-      for (const auto& read :
-           reads(state, port, member, region, query.tile_extent, budget,
-                 query.limits.maximum_records,
-                 state.collective && !state.complete ? &retained_ports
-                                                     : nullptr)) {
+      const auto support = state.collective && !state.complete
+                               ? state.collective_support(retained_ports)
+                               : state.member_support(port, member, region);
+      for (const auto& read : reads(state, support, query.tile_extent, budget,
+                                    query.limits.maximum_records)) {
         check(builder.read_input(task, std::get<0>(read), std::get<1>(read),
                                  std::get<2>(read)));
       }
@@ -264,13 +361,24 @@ Result<ps_prepared_kernel_v8> prepare(const physical::KernelDesc& description,
               "generation output schema mismatch");
     }
     const auto& first = query.writes[0];
-    const auto scratch_region = state.complete || state.collective
-                                    ? Region{}
-                                    : fixed_tensor::view_region(first.layout);
-    require(query.scratch ==
-                std::array<std::uint64_t, 3>{
-                    state.task_scratch(first.port, scratch_region), 0, 0},
-            "generation task scratch mismatch");
+    require(first.port < state.outputs.size() &&
+                first.member <
+                    state.outputs[first.port].result_schema->tensors.size(),
+            "generation output tile mismatch");
+    const bool direct_support =
+        state.reads_singletons_by_slot && query.writes.size() == 1 &&
+        !state.complete && !state.collective &&
+        query.scratch == std::array<std::uint64_t, 3>{} &&
+        state.matches_scratchless_support(first, query.reads);
+    Region scratch_region;
+    if (!direct_support) {
+      if (!state.complete && !state.collective)
+        scratch_region = fixed_tensor::view_region(first.layout);
+      require(query.scratch ==
+                  std::array<std::uint64_t, 3>{
+                      state.task_scratch(first.port, scratch_region), 0, 0},
+              "generation task scratch mismatch");
+    }
     unsigned write_index = 0;
     const auto validate_write = [&](const Address& expected) {
       require(write_index < query.writes.size(),
@@ -279,11 +387,9 @@ Result<ps_prepared_kernel_v8> prepare(const physical::KernelDesc& description,
       require(Address{view.port, view.member, view.tile_index} == expected &&
                   view.domain == physical::Domain::Host,
               "generation output tile mismatch");
-      const auto grid =
-          take(TileGrid::from_schema(*state.outputs[view.port].result_schema,
-                                     query.tile_extent, view.member));
-      require(fixed_tensor::matches_region(
-                  view.layout, take(grid.region(view.tile_index))) &&
+      const auto grid = take(preparation_grid(
+          query, state.outputs[view.port].result_schema, view.member));
+      require(matches_grid_region(view, grid) &&
                   view.layout.element_type ==
                       state.outputs[view.port]
                           .result_schema->tensors[view.member]
@@ -309,22 +415,52 @@ Result<ps_prepared_kernel_v8> prepare(const physical::KernelDesc& description,
     }
     require(write_index == query.writes.size(),
             "generation output tile arity mismatch");
-    std::vector<unsigned> retained_ports;
-    if (state.collective && !state.complete)
-      for (const auto& write : query.writes)
-        if (std::find(retained_ports.begin(), retained_ports.end(),
-                      write.port) == retained_ports.end())
-          retained_ports.push_back(write.port);
-    std::sort(retained_ports.begin(), retained_ports.end());
-    const auto expected_reads =
-        reads(state, first.port, first.member,
-              state.complete || state.collective
-                  ? Region{}
-                  : fixed_tensor::view_region(first.layout),
-              query.tile_extent, ResourceBudget{}, query.reads.size(),
-              state.collective && !state.complete ? &retained_ports : nullptr);
-    require(query.reads.size() == expected_reads.size(),
-            "generation input tile arity mismatch");
+    const auto* previous = previous_singleton_binding(state, query);
+    if (!direct_support) {
+      std::vector<unsigned> retained_ports;
+      if (state.collective && !state.complete)
+        for (const auto& write : query.writes)
+          if (std::find(retained_ports.begin(), retained_ports.end(),
+                        write.port) == retained_ports.end())
+            retained_ports.push_back(write.port);
+      std::sort(retained_ports.begin(), retained_ports.end());
+      const auto support =
+          state.collective && !state.complete
+              ? state.collective_support(retained_ports)
+              : state.member_support(first.port, first.member, scratch_region);
+      if (!exact_read_tiles(support, query.reads) &&
+          !singleton_support_is_covered(state, query, support, previous)) {
+        const auto expected = reads(state, support, query.tile_extent,
+                                    ResourceBudget{}, query.reads.size());
+        require(query.reads.size() == expected.size(),
+                "generation input tile arity mismatch");
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+          const auto& view = query.reads[i];
+          require(
+              Address{view.port, view.member, view.tile_index} == expected[i],
+              "generation input tile mismatch");
+        }
+      }
+    }
+    const auto validate_input = [&](const KernelView& view,
+                                    const ReadGroup& group) {
+      require(view.tile_index < group.grid.tile_count(),
+              "generation input tile mismatch");
+      require(view.layout.element_type == group.type &&
+                  matches_grid_region(view, group.grid),
+              "generation input layout mismatch");
+    };
+    if (previous) {
+      for (unsigned i = 0; i < query.reads.size(); ++i)
+        validate_input(query.reads[i], previous->groups[i]);
+      ps_prepared_kernel_v8 borrowed{};
+      borrowed.struct_size = sizeof(borrowed);
+      borrowed.abi_version = PS_FIXED_INVOCATION_ABI_VERSION_8;
+      borrowed.context = previous;
+      borrowed.invoke_cpu = invoke;
+      borrowed.release = release_borrowed_cpu;
+      return Answer(borrowed);
+    }
     auto kernel = std::make_unique<Kernel>();
     kernel->program = &state;
     for (const auto& view : query.writes) {
@@ -337,23 +473,20 @@ Result<ps_prepared_kernel_v8> prepare(const physical::KernelDesc& description,
         kernel->groups.push_back(
             {p,
              m,
-             take(TileGrid::from_schema(*state.inputs[p].result_schema,
-                                        query.tile_extent, m)),
+             take(preparation_grid(query, state.inputs[p].result_schema, m)),
              state.inputs[p].result_schema->tensors[m].descriptor.element_type,
              {}});
       }
     }
-    for (unsigned i = 0; i < expected_reads.size(); ++i) {
+    for (unsigned i = 0; i < query.reads.size(); ++i) {
       const auto& view = query.reads[i];
-      require(Address{view.port, view.member, view.tile_index} ==
-                      expected_reads[i] &&
+      require(view.port < state.inputs.size() &&
+                  view.member <
+                      state.inputs[view.port].result_schema->tensors.size() &&
                   view.domain == physical::Domain::Host,
               "generation input tile mismatch");
       auto& group = kernel->groups[kernel->input_base[view.port] + view.member];
-      require(view.layout.element_type == group.type &&
-                  fixed_tensor::matches_region(
-                      view.layout, take(group.grid.region(view.tile_index))),
-              "generation input layout mismatch");
+      validate_input(view, group);
       group.slots.emplace_back(view.tile_index, i);
     }
     ps_prepared_kernel_v8 result{};

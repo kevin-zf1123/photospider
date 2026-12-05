@@ -20,6 +20,14 @@
 
 PreparedState 与 kernel 包装对象、保留 operation/device 的 owner 包装对象、准备阶段 view 数组和全部 PreparedPlan 表容量均提交实际 host 字节数。Native 容量表提交数组存储，其内嵌对象已计入 PreparedState。PreparedPlan 或 PreparedKernel 的副本共享 owner，不重复提交计数。独立准备分别拥有自己的表。准备中途失败会退休每项已完成分配，并保留峰值。Query 栈对象和固定预留余量不计入堆分配。
 
+物理 CPU 执行器的一次准备过程可以在 workspace 中保留四个不可变成员网格和一个已接管的 ABI 9 绑定。工厂逐任务校验实际输入和输出 tile，确认上一绑定对当前任务仍然有效后可以返回借用引用。匹配的任务共享原包装对象的额度和释放回调。独立的准备过程以及不同的 operation 或 device owner 分别持有各自的绑定。
+
+对于按调用端口顺序写入的独立 CPU 任务，如果每个任务内部的读 tile ID 严格递增，物理执行器可直接使用 Plan 的读列表。如果相邻任务中对应的 ID 也相差一，则由首个任务提供起始 ID。每个 CPU lane 在调用任务前将物理布局转换成 ABI 视图，在回调返回后复用存储区。准备阶段的选择门槛取决于 Plan 的布局数、每个任务的视图数和 Context 的 worker 数。若该区间按任务 ID 顺序覆盖整个 block，调度器记录已经提交的前缀，用位图登记已完成的提交，并由尚未提交的后缀确定跳过的任务。准备阶段预留输入 Region 目录的容量。已通过索引校验的 Host 绑定可直接绑定封存的 tile。首次需要按窗口核对绑定的提交构造该目录，后续提交共享它。
+
+模块提交在 provider 准入前核对所有 DirectTiles 输入的 backing 是否重复。输入名称和 owner 地址先使用 512 字节栈缓冲，额外存储向目标 Root 的元数据额度申请。校验按 tile 顺序扣减输入 Result 的查找工作量，成功或失败后均释放临时存储。 校验可以从匹配的封存修订中为每个 Host 输入成员借用一次仿射目录。索引位置的 span 必须逐轴匹配声明输入网格的偏移与长度，未命中时通过普通窗口查找。两条路径都按原规则扣减输入 Result 的查找工作量。
+
+对于至少包含 32 个 tile 且 Host 可读的完整输出成员，物理执行器将校验后的几何信息按页保存，每页最多 32 项。每页持有自己的元数据预留、页内各项共用的一份张量描述符，以及按实际条目数分配的数组。若 tile 平移前后的各轴长度、步长、字节偏移和存储大小一致，可以复用已校验的字节区间。准备阶段仍逐项检查平移后的 Region 是否在描述符范围内。每次 Run 为每个 span 绑定本次的像素存储。独立保留一个 span 会同时保留该 span 的像素存储和所在页的几何信息，最后一个引用释放后归还。末页仅保存剩余条目。
+
 Native 准备查询实际分配容量并保留容量表。Device 对象与 native kernel 包装对象向 context 资源根申报托管 metadata。驱动内部分配不在已申报容量模型内。
 
 ## Context、Run 与 block 准入
@@ -38,9 +46,25 @@ Run 与 value-identity owner 对象、保留的 input-identity 和 delivery-ring
 
 每次 block activation 原子预留全部输出容量，以及各 backend、各 domain 的最大 task scratch 乘以该 backend 的活动 lane 数。Native reservation 使用查询后的取整容量。分配将 reservation 分成 storage lease；block 退出时释放未使用容量。导出 Result 保留其 storage lease。因此，只要先前导出的 Result 仍存活，后续 Run 就可能准入失败；释放该 Result 后可以成功。
 
+物理执行器依据已经验证的任务依赖，限制每次 block 激活使用的 scratch lane 数。若源任务的第一个后继与目标任务的第一个前驱互相匹配，就用该边将两个任务连入同一条有序链。块内的链彼此不相交。链的总数和指定后端的连续段数分别给出该后端并行任务数的上界。Run 取两个上界的较小值，并应用本次运行和 Context 的并发限制。CPU 任务分组宽度仍按任务数计算，每次激活按当前块的输出和 scratch 需求准入。 物理执行器在准备期间统计纯 CPU block 的输出 tile 数，要求所有 placement、输出和 scratch 都使用 Host 域。激活时若没有缓存查询结果，执行器直接用该数量申请容量，只构造 Host 持有者目录。存在缓存查询结果时，执行器按实际未命中的任务计算。
+
+对于只有一个返回值的单个 CPU/Host Return 块，物理执行器可在 Frame 的指针数组中管理小型中间输出。准备阶段选取一个连续区间，其中至少有 256 个大小相同的 Produced tile，每个至多 4 KiB，且对齐要求可由系统页对齐满足。该区间排除返回值。启用退休观察者、tile 缓存或原生存储时，Run 使用常规存储所有者。每个私有输出仍有独立、清零、页对齐的分配，在块准入时各占一个条目。最后一次使用后释放该分配并扣减实际 payload，块在到达边界前继续持有预留容量。
+
+单个 Return 块含至少 256 个 Produced Value 时，每次 Run 为这些身份记录分配一份元数据数组。每个 Produced Value 分别预留全局唯一的 ObjectId，Frame 内的记录共享数组所有权。Frame 释放数组后，观察者和返回的 Result 继续持有自己的存储及规范身份。
+
+在 Apple 芯片上，如果 Plan 中唯一的 CPU ABI 9 kernel 明确承诺自行初始化工作区，物理执行器会为小于 128 MiB 的 Host scratch 使用私有对齐堆分配。在 x86-64 Linux 上，设置 `PHOTOSPIDER_PHYSICAL_LINUX_HEAP_SCRATCH=1` 可为小于 32 MiB 的工作区启用相同策略。Run 释放分配后，系统堆可能保留部分驻留页供后续 Run 使用。同一构建中的 factory 标记覆盖回调及其辅助线程的全部 scratch 读取。分配器在调用前准入声明的字节数并记录实际分配。TV-ROF 实现先写入输入和状态数组，完整构造每份检查快照后才交给检查线程。Matte 膨胀和腐蚀会在水平或垂直扫描读取临时行之前填好该行。含原生设备资源的 Plan 使用通用 scratch 策略。
+
+在物理执行器中，同一 CPU lane 的同步回调按顺序复用一组调用视图。每个已接受的 GPU 提交独占一组视图，直至收到终态完成事件。协调器为每个已提交任务保留状态和计时记录，按 lane 结算本批已完成的任务。对通过校验的大型单调用 CPU 任务区间，`PHOTOSPIDER_PHYSICAL_CPU_GROUP=throughput` 以首个任务开始到最后一个任务完成的 96 µs 为目标，每批至多 64 个任务。同一 Context 中有多个 Run 执行时，该模式每次新准入至多四个任务。`adaptive` 设置的目标为 32 µs，每批至多 16 个任务。
+
+多个 Run 同时执行时，worker 可以在相邻的 CPU 回调之间切换到队首工作。只有队列的任务容量容得下当前批次的剩余任务时，才将这些任务放到队尾。其他 worker 可以用同一个 lane 及其 scratch 接续该批次。最后一个回调返回后，协调器收到整个批次的一次完成通知。测得的批次耗时包含等待恢复执行的时间。
+
+当 Context 有多个工作线程且任务区间进入吞吐模式时，可由工作线程初始化较小的 Host kernel 输出。`PHOTOSPIDER_PHYSICAL_WORKER_ZERO` 未设置或取 `auto` 时，工作线程在调用 kernel 前，将大小处于 [256 B, 16 KiB) 的输出缓冲区全部清零，包括边缘 tile 的填充字节。取 `0` 时，kernel 输出在 block 分配期间初始化。显式取 `1` 时，工作线程负责大小处于 [16 KiB, 1 MiB) 的输出。
+
 Run 不展开依赖，也不重新选择 placement。`maximum_block_activations` 默认是 1,048,576，`maximum_work` 默认是 268,435,456。准备阶段计算各 block 的簿记与 COPY work。每次 activation 进入前，从 Run 上限与 context 根扣除该费用；空循环也有正的费用。Legacy invocation 8 的数值循环继续使用 prepared contract，没有 work-service 回调。显式启用的 typed CPU invocation 9 借用本次 Run 的 work/stage 服务，各数值段在计算前准入；`work` 包含声明的算术与 limb 单位，`stages` 包含显式精化 attempt。
 
 Coordinator 与 invocation 9 callback 共用同步的 Run admission。先检查各 Run 独立的 `maximum_work`、`maximum_refinement_stages`，再向共享 Context root 原子准入 `{work, stages}`，成功后才提交两维 Run 计数。拒绝不增加任一维度，按剩余额度检查 uint64 溢出。Context root 跨 Run 累计成功准入量；一次拒绝不会永久锁定 root 失败。每次 submit 创建新的 Run 账本与 sticky Run failure，prepared context 不持有这些计数。
+
+物理 CPU 执行器可以在仅有一个返回块的工作流中，将尚可使用的 work 额度分配给各条 CPU lane。每个仅含正 work 的请求都在计算前从所在 lane 原子扣减。其他调用方需要额度时，root 可以收回尚未使用的部分。读取 root 统计时收回所有 lane 的剩余额度，并将得到的总量与直接向 root 提交的额度请求排序。发布 Run 诊断时汇总实际已用额度。同时申请 work 和 stage 的请求仍走同步准入。并行 Run 和从较大输出网格中请求单个 tile 的 Run 可以使用此路径。对只有一个 CPU ABI 9 任务的 Run，各读视图对应的 tile 字节数与输出 tile 字节数合计达到 8 KiB 时，也可使用该路径，包括返回标量的整图归约。自动模式在帧的必需分配完成后预留 lane 元数据，其余容量不足时使用同步准入。
 
 `ExecutionDiagnostics::issued_work` 表示本 Run 已成功准入的 coordinator/invocation 9 工作，不等于 CPU 指令数，也不包含 legacy invocation 8 内部数值工作。取消、task 失败与 drain 不退还已准入 work/stage。Host 预算拒绝保存 `Resource`/`Run` 归因及已知 node/task；coordinator 在有界安全点停止后续准入，排空已接受工作。拒绝与 issue 竞争时，可能留下一个已接受的在途 invocation。取消保持终态优先级；预算失败不通过设置取消标志表达。CPU 服务仅借用至同步返回，不得存入 prepared state 或跨 Run 复用。
 

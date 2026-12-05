@@ -13,6 +13,9 @@
 #include "photospider/data/storage.hpp"
 
 namespace ps {
+namespace data_internal {
+class PreparedResultMember;
+}
 
 /**
  * @brief Closed built-in scalar element vocabulary.
@@ -237,6 +240,12 @@ class PHOTOSPIDER_API TensorSpan final {
  private:
   friend class ResultBuilder;
   friend class Tensor;
+  friend class data_internal::PreparedResultMember;
+  static Result<TensorSpan> layout_template(const TensorDescriptor& descriptor,
+                                            const Region& region,
+                                            const StridedLayout& layout,
+                                            std::uint64_t bytes,
+                                            bool tile_padding);
   static Result<TensorSpan> from_storage_impl(
       const TensorDescriptor& descriptor, const Region& region,
       const StridedLayout& layout, std::shared_ptr<const CpuStorage> storage,

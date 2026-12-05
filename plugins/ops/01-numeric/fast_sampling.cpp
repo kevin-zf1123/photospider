@@ -22,6 +22,7 @@ struct Sampling final : Program {
   Sampling(unsigned mode, const std::vector<OperationMetadata>& input,
            const Parameters& p)
       : kind(mode) {
+    reads_singletons_by_slot = true;
     const auto n = integer(p, "count");
     require(n >= 1 && n <= 1048576, "native sampling count");
     count = static_cast<std::uint64_t>(n);

@@ -19,6 +19,7 @@ class PHOTOSPIDER_API TensorBudget final {
 
  private:
   friend class ResultBuilder;
+  friend class data_internal::PreparedResultMember;
   friend class data_internal::ResultDeviceAccess;
   Status charge(std::uint64_t bytes);
   void release(std::uint64_t bytes) noexcept;

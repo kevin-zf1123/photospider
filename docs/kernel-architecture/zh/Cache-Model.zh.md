@@ -78,6 +78,8 @@ Reservation 属于 block，其他 Run 不得撤回。Tile 释放的容量在 blo
 
 IR/Plan identity 用于复现与可选 host artifact 查找。PreparedPlan 复用共享不可变 code/resource。不可变输入 snapshot 工具可以在 executor 外保留，提供 binding owner，不授予执行结果复用资格。
 
+物理执行器在每个 Context 中保留一份 Host 绑定校验记录。对同一份不可变 Plan 再次 prepare 时，如果所有输入名称、封存的 Result 和捕获的访问范围一致，就可复用校验结果。缓存持有弱引用，每次复用仍向输入 Result 计入逐 tile 查找的工作量。Plan 或输入视图发生变化后，提交时重新校验。
+
 宿主通过 `ExecutionContextConfig::tile_cache_bytes` 设置 Context 内的 Host tile 缓存，零表示关闭。在单 block Plan 中，CPU COPY 和声明 `OperationDefinition::reusable_tiles` 的确定性、无副作用 CPU 实现可以复用一个 task 的全部输出。该声明要求输出只依赖静态准备数据、声明的读取视图及其字节。对象 ID、可变外部状态和分配地址均不能影响此类实现的输出。
 
 缓存键包括有序 schema、参数、选定资源身份、kernel 和 placement、物理视图、tile 边长以及读取的传递依赖。外部不可变 allocation 按字节范围计算内容摘要。task 就绪并命中后直接借用缓存 backing，跳过原生调用，仍遵循原有 call retirement 和取消规则。当前 Run 创建自己的 Result 身份和封套。提交与完成 task 计数仅统计实际 backend 工作。

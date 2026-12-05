@@ -9,6 +9,7 @@
 
 #include "photospider/core/checked_math.hpp"
 #include "photospider/data/result.hpp"
+#include "photospider/data/tile_region_dimensions.hpp"
 
 namespace ps {
 struct TileSet::Storage {
@@ -311,25 +312,8 @@ Result<Region> TileGrid::region(TileIndex tile) const {
   if (tile >= count_)
     return Result<Region>(
         Status{ErrorCode::InvalidArgument, "tile index outside grid"});
-  const auto column = tile % columns_;
-  const auto row = (tile / columns_) % rows_;
-  auto batch = tile / columns_ / rows_;
   std::vector<RegionDimension> dimensions(rank_);
-  for (std::uint32_t axis = 0; axis < rank_; ++axis)
-    dimensions[axis] = {0, shape_[axis]};
-  for (std::uint32_t axis = rank_; axis-- > 0;) {
-    if (!(batch_axis_mask_ & (1U << axis)))
-      continue;
-    dimensions[axis] = {batch % shape_[axis], 1};
-    batch /= shape_[axis];
-  }
-  const auto height = row * extent_, width = column * extent_;
-  if (height_axis_ < rank_)
-    dimensions[height_axis_] = {
-        height, std::min(extent_, shape_[height_axis_] - height)};
-  if (width_axis_ < rank_)
-    dimensions[width_axis_] = {width,
-                               std::min(extent_, shape_[width_axis_] - width)};
+  data_internal::tile_region_dimensions(*this, tile, dimensions.data());
   return Result<Region>(Region(std::move(dimensions)));
 }
 Result<Footprint> TileGrid::coverage(const TileSet& tiles,

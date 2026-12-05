@@ -59,17 +59,22 @@ struct ResourceBudget::Impl {
     } catch (...) {
     }
   }
-  std::atomic<std::uint64_t> issued_work{0};
+  // Includes reclaimable, unspent lane balances. Revoke those balances under
+  // mutex before reporting an exact total or publishing a work-limit failure.
+  core_internal::WorkCredits* work_groups = nullptr;
+  std::atomic<std::uint64_t> work_upper{0};
+  std::uint64_t recall_work_locked() noexcept;
+  bool admit_exact_locked(std::uint64_t amount) noexcept;
   bool admit_work(std::uint64_t amount) {
     if (!amount)
       return true;
-    auto prior = issued_work.load(std::memory_order_relaxed);
+    auto prior = work_upper.load(std::memory_order_relaxed);
     do {
       if (!core_internal::can_add(amount, prior, limits.maximum_work))
         return false;
-    } while (!issued_work.compare_exchange_weak(prior, prior + amount,
-                                                std::memory_order_relaxed,
-                                                std::memory_order_relaxed));
+    } while (!work_upper.compare_exchange_weak(prior, prior + amount,
+                                               std::memory_order_acquire,
+                                               std::memory_order_relaxed));
     return true;
   }
   bool fits(const ResourceCapacity& c) const {

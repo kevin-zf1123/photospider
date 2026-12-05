@@ -9,6 +9,7 @@
 
 #include "08-transform/forward_affine.hpp"
 #include "common/registry.hpp"
+#include "photospider/plugin/bounded_cpu.hpp"
 
 namespace ps::plugin_internal::transform {
 namespace {
@@ -177,11 +178,12 @@ Status register_transform_affine(OperationRegistry* registry) {
                             }));
   if (!status.ok())
     return status;
-  status = registry->register_operation(generation::operation(
-      "transform.build_affine_matrix", 5, {}, {{"value", matrix_schema()}},
-      [](const auto& in, const auto&) {
-        return std::make_shared<BuildAffine>(in);
-      }));
+  status =
+      registry->register_operation(bounded_cpu_operation(generation::operation(
+          "transform.build_affine_matrix", 5, {}, {{"value", matrix_schema()}},
+          [](const auto& in, const auto&) {
+            return std::make_shared<BuildAffine>(in);
+          })));
   if (!status.ok())
     return status;
   params = frame_parameters();

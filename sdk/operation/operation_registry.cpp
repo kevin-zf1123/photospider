@@ -21,6 +21,9 @@
 #include "photospider/core/checked_math.hpp"
 #include "photospider/core/resource_observation.hpp"
 #include "photospider/core/utf8_validation.hpp"
+#include "photospider/plugin/bounded_cpu.hpp"
+#include "photospider/plugin/initialized_host_scratch.hpp"
+#include "sdk/operation/kernel_preparation_workspace.hpp"
 #include "sdk/operation/operation_exception.hpp"
 #include "sdk/operation/operation_module.hpp"
 #include "sdk/operation/port_validation.hpp"
@@ -321,6 +324,49 @@ struct PreparedOperation::Impl final {
   ResourceSet resources;
   std::vector<std::shared_ptr<const DiagnosticDefinition>> diagnostics;
 };
+namespace {
+struct BoundedCpuFactory {
+  decltype(OperationDefinition::prepare_kernel) prepare;
+  Result<ps_prepared_kernel_v8> operator()(
+      const physical::KernelDesc& kernel, const physical::Placement& placement,
+      const KernelPreparation& query, const ResourceSet& resources,
+      const ps_native_gpu_service_v2* native) const {
+    return prepare(kernel, placement, query, resources, native);
+  }
+};
+struct InitializedHostScratchFactory {
+  decltype(OperationDefinition::prepare_kernel_v9) prepare;
+  Result<ps_prepared_kernel_v9> operator()(
+      const physical::KernelDesc& kernel, const physical::Placement& placement,
+      const KernelPreparation& query, const ResourceSet& resources,
+      const ps_native_gpu_service_v2* native) const {
+    return prepare(kernel, placement, query, resources, native);
+  }
+};
+}  // namespace
+OperationDefinition plugin_internal::bounded_cpu_operation(
+    OperationDefinition op) {
+  if (op.prepare_kernel)
+    op.prepare_kernel = BoundedCpuFactory{std::move(op.prepare_kernel)};
+  return op;
+}
+bool plugin_internal::KernelPreparationWorkspace::bounded_cpu(
+    const PreparedOperation& operation) noexcept {
+  return operation.impl_->definition->prepare_kernel
+             .target<BoundedCpuFactory>() != nullptr;
+}
+OperationDefinition plugin_internal::initialized_host_scratch_operation(
+    OperationDefinition op) {
+  if (op.prepare_kernel_v9)
+    op.prepare_kernel_v9 =
+        InitializedHostScratchFactory{std::move(op.prepare_kernel_v9)};
+  return op;
+}
+bool plugin_internal::KernelPreparationWorkspace::initializes_host_scratch(
+    const PreparedOperation& operation) noexcept {
+  return operation.impl_->definition->prepare_kernel_v9
+             .target<InitializedHostScratchFactory>() != nullptr;
+}
 PreparedOperation::PreparedOperation(std::shared_ptr<const Impl> impl)
     : impl_(std::move(impl)) {}
 Result<OperationProgram> PreparedOperation::lower(
@@ -462,6 +508,79 @@ Result<PreparedKernel> PreparedOperation::prepare_kernel(
     const ps_native_gpu_service_v2* native_gpu,
     std::shared_ptr<const void> device_owner,
     const ResourceBudget& budget) const {
+  return plugin_internal::KernelPreparationWorkspace::link(
+      *this, program, task_id, outputs, native_gpu, std::move(device_owner),
+      budget, nullptr);
+}
+
+namespace plugin_internal {
+auto KernelPreparationWorkspace::active_query() noexcept -> ActiveQuery& {
+  static thread_local ActiveQuery active{};
+  return active;
+}
+}  // namespace plugin_internal
+
+void plugin_internal::release_borrowed_cpu(const void*) noexcept {}
+const void* plugin_internal::previous_cpu_binding(
+    const KernelPreparation& query, const void* family) noexcept {
+  auto& active = KernelPreparationWorkspace::active_query();
+  if (active.query != &query || !active.storage || !active.work_v9 || !family)
+    return nullptr;
+  active.requested_family = family;
+  return active.storage->family == family ? active.storage->previous.context
+                                          : nullptr;
+}
+Result<TileGrid> plugin_internal::preparation_grid(
+    const KernelPreparation& query,
+    const std::shared_ptr<const SchemaTemplate>& schema, std::uint32_t member) {
+  if (!schema)
+    return Result<TileGrid>(
+        Status{ErrorCode::InvalidArgument, "missing grid schema"});
+  const auto active = KernelPreparationWorkspace::active_query();
+  const auto resolve = [&] {
+    return TileGrid::from_schema(*schema, query.tile_extent, member);
+  };
+  if (active.query != &query || !active.storage)
+    return resolve();
+  auto& storage = *active.storage;
+  for (const auto& entry : storage.grids) {
+    if (entry.schema.get() == schema.get() && entry.member == member &&
+        entry.grid.tile_extent() == query.tile_extent)
+      return Result<TileGrid>(entry.grid);
+  }
+  auto result = resolve();
+  if (result.ok()) {
+    auto& entry = storage.grids[storage.next_grid];
+    entry = {schema, member, result.value()};
+    storage.next_grid = (storage.next_grid + 1) % storage.grids.size();
+  }
+  return result;
+}
+
+Result<PreparedKernel> plugin_internal::KernelPreparationWorkspace::prepare(
+    const PreparedOperation& operation, physical::Id task_id,
+    const std::vector<physical::Id>& outputs,
+    const ps_native_gpu_service_v2* native_gpu,
+    std::shared_ptr<const void> device_owner) {
+  if (linking_)
+    return link(operation, program_, task_id, outputs, native_gpu,
+                std::move(device_owner), budget_, nullptr);
+  linking_ = true;
+  struct Finish {
+    bool& linking;
+    ~Finish() { linking = false; }
+  } finish{linking_};
+  return link(operation, program_, task_id, outputs, native_gpu,
+              std::move(device_owner), budget_, this);
+}
+
+Result<PreparedKernel> plugin_internal::KernelPreparationWorkspace::link(
+    const PreparedOperation& operation, const physical::Program& program,
+    physical::Id task_id, const std::vector<physical::Id>& outputs,
+    const ps_native_gpu_service_v2* native_gpu,
+    std::shared_ptr<const void> device_owner, const ResourceBudget& budget,
+    KernelPreparationWorkspace* workspace) {
+  const auto& impl = operation.impl_;
   using Answer = Result<PreparedKernel>;
   if (task_id >= program.tasks.size())
     return Answer({ErrorCode::InvalidArgument, "invalid prepared task"});
@@ -473,36 +592,74 @@ Result<PreparedKernel> PreparedOperation::prepare_kernel(
   const auto& placement = program.placements[task.placement];
   const bool budgeted = kernel.abi_version == 9 &&
                         placement.backend == physical::Backend::Cpu &&
-                        impl_->definition->prepare_kernel_v9;
-  if (kernel.operation != impl_->definition->key ||
+                        impl->definition->prepare_kernel_v9;
+  if (kernel.operation != impl->definition->key ||
       (!budgeted &&
-       (kernel.abi_version != 8 || !impl_->definition->prepare_kernel)))
+       (kernel.abi_version != 8 || !impl->definition->prepare_kernel)))
     return Answer({ErrorCode::TypeMismatch, "kernel contract is not linked"});
   try {
-    std::uint64_t bytes = sizeof(KernelPreparation);
-    auto count = [&](std::uint64_t size, std::uint64_t width) {
-      if (!core_internal::checked_multiply_add(size, width, bytes, &bytes))
-        throw std::bad_alloc();
-    };
-    count(impl_->traits.outputs.size(), sizeof(OperationMetadata));
-    count(task.reads.size(), sizeof(KernelView));
-    count(task.writes.size(), sizeof(KernelView));
-    auto metadata = budget.reserve(ResourceCapacity::host(bytes, bytes));
-    if (!metadata.ok())
-      return Answer(metadata.status());
-    auto query_lease = metadata.take_value();
-    KernelPreparation query(impl_->definition->key, impl_->inputs,
-                            impl_->parameters, task.parameters);
-    const auto reserve = [&](auto& values, std::size_t count) {
-      const auto previous = values.capacity();
-      values.reserve(count);
-      core_internal::ResourceMetadataAccess::commit(
-          query_lease, (values.capacity() - previous) * sizeof(values[0]));
-    };
-    reserve(query.reads, task.reads.size());
-    reserve(query.writes, task.writes.size());
-    reserve(query.outputs, impl_->traits.outputs.size());
-    query.static_state = state();
+    ResourceLease local_lease;
+    KernelPreparation query(impl->definition->key, impl->inputs,
+                            impl->parameters, task.parameters);
+    std::shared_ptr<Owners> local_owners;
+    auto& owners = workspace ? workspace->owners_ : local_owners;
+    QueryStorage* storage = nullptr;
+    if (workspace) {
+      auto& cache = workspace->storage_;
+      if (!owners || owners->operation.get() != impl.get() ||
+          owners->device.get() != device_owner.get() ||
+          owners->device.owner_before(device_owner) ||
+          device_owner.owner_before(owners->device)) {
+        cache.reset();
+        owners.reset();
+      }
+      if (!cache || cache->reads.size() != task.reads.size() ||
+          cache->writes.size() != task.writes.size() ||
+          cache->outputs.size() != impl->traits.outputs.size()) {
+        cache.emplace();
+      }
+      storage = &*cache;
+      storage->exchange(query);
+    }
+    // Only the storage survives a callback. Its borrowed query always names
+    // this task's parameters, ports, layouts and scratch.
+    struct ReturnStorage {
+      QueryStorage* storage;
+      KernelPreparation& query;
+      ~ReturnStorage() {
+        if (storage)
+          storage->exchange(query);
+      }
+    } return_storage{storage, query};
+    auto& query_lease = storage ? storage->metadata : local_lease;
+    if (!query_lease.valid()) {
+      std::uint64_t bytes = sizeof(KernelPreparation);
+      const auto count = [&](std::uint64_t size, std::uint64_t width) {
+        if (!core_internal::checked_multiply_add(size, width, bytes, &bytes))
+          throw std::bad_alloc();
+      };
+      count(impl->traits.outputs.size(), sizeof(OperationMetadata));
+      count(task.reads.size(), sizeof(KernelView));
+      count(task.writes.size(), sizeof(KernelView));
+      auto metadata = budget.reserve(ResourceCapacity::host(bytes, bytes));
+      if (!metadata.ok())
+        return Answer(metadata.status());
+      query_lease = metadata.take_value();
+      const auto reserve = [&](auto& values, std::size_t n) {
+        values.reserve(n);
+        core_internal::ResourceMetadataAccess::commit(
+            query_lease, values.capacity() * sizeof(values[0]));
+      };
+      reserve(query.reads, task.reads.size());
+      reserve(query.writes, task.writes.size());
+      reserve(query.outputs, impl->traits.outputs.size());
+      for (const auto& output : impl->traits.outputs)
+        query.outputs.push_back({std::shared_ptr<const SchemaTemplate>(
+            impl, &*output.result_schema)});
+    }
+    query.reads.clear();
+    query.writes.clear();
+    query.static_state = operation.state();
     query.tile_extent = program.tile_extent;
     query.scratch = task.scratch;
     for (const auto& read : task.reads) {
@@ -521,41 +678,61 @@ Result<PreparedKernel> PreparedOperation::prepare_kernel(
       query.writes.push_back({port, tile.member, tile.tile_index, tile.domain,
                               tile.bytes, program.layouts.at(tile.layout)});
     }
-    for (const auto& output : impl_->traits.outputs)
-      query.outputs.push_back({std::shared_ptr<const SchemaTemplate>(
-          impl_, &*output.result_schema)});
-    struct Owners {
-      ResourceLease metadata;
-      std::shared_ptr<const Impl> operation;
-      std::shared_ptr<const void> device;
-    };
-    auto owner_lease = budget.reserve(
-        ResourceCapacity::host(sizeof(Owners) + 64, sizeof(Owners) + 64));
-    if (!owner_lease.ok())
-      return Answer(owner_lease.status());
-    auto owners = std::make_shared<Owners>(
-        Owners{owner_lease.take_value(), impl_, std::move(device_owner)});
-    core_internal::ResourceMetadataAccess::commit(owners->metadata,
-                                                  sizeof(Owners));
+    if (!owners) {
+      auto lease = budget.reserve(
+          ResourceCapacity::host(sizeof(Owners) + 64, sizeof(Owners) + 64));
+      if (!lease.ok())
+        return Answer(lease.status());
+      owners = std::make_shared<Owners>(
+          Owners{lease.take_value(), impl, std::move(device_owner)});
+      core_internal::ResourceMetadataAccess::commit(owners->metadata,
+                                                    sizeof(Owners));
+    }
     ResourceAllocationScope bridge_scope(budget);
+    auto& active = active_query();
+    const auto previous = active;
+    struct RestoreQuery {
+      ActiveQuery& active;
+      ActiveQuery previous;
+      ~RestoreQuery() { active = previous; }
+    } restore{active, previous};
+    active = {&query, storage, budgeted, nullptr};
     if (budgeted) {
       auto prepared = core_internal::invoke_callback([&] {
-        return impl_->definition->prepare_kernel_v9(
-            kernel, placement, query, impl_->resources, native_gpu);
+        return impl->definition->prepare_kernel_v9(kernel, placement, query,
+                                                   impl->resources, native_gpu);
       });
       if (!prepared.ok())
         return Answer(prepared.status());
       auto raw = prepared.take_value();
+      const void* family = active.requested_family;
+      if (raw.release == release_borrowed_cpu) {
+        // The provider has validated this task. Only an identical, already
+        // adopted v9 entry from the current owner and recipe may be borrowed.
+        if (!storage || !family || family != storage->family || !raw.context ||
+            raw.context != storage->previous.context ||
+            raw.invoke_cpu != storage->previous.invoke_cpu ||
+            raw.struct_size != sizeof(raw) ||
+            raw.abi_version != PS_FIXED_INVOCATION_ABI_VERSION_9)
+          return Answer(
+              {ErrorCode::InvalidArgument, "invalid borrowed CPU binding"});
+        return Answer(storage->retained);
+      }
       auto result = PreparedKernel::adopt(raw, owners, budget);
       if (!result.ok() && raw.release) {
         core_internal::CallbackEnvironment environment;
         raw.release(raw.context);
       }
+      if (result.ok() && family && raw.context) {
+        storage->retained = result.value();
+        storage->previous = raw;
+        storage->family = family;
+      }
       return result;
     }
     auto prepared = core_internal::invoke_callback([&] {
-      return impl_->definition->prepare_kernel(kernel, placement, query,
-                                               impl_->resources, native_gpu);
+      return impl->definition->prepare_kernel(kernel, placement, query,
+                                              impl->resources, native_gpu);
     });
     if (!prepared.ok())
       return Answer(prepared.status());

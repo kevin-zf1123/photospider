@@ -1,9 +1,11 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "photospider/data/result.hpp"
+#include "photospider/data/tiles.hpp"
 
 namespace ps::execution_internal {
 class ResultWindowAccess final {
@@ -31,6 +33,40 @@ class ResultWindowAccess final {
   static Result<ResultTensorReadWindow> replace_backing(
       ResultTensorReadWindow window, TensorSpan backing,
       ResourceLease metadata = {});
+  // Compare both the concrete publication and captured permissions. A weak
+  // validation key can expire while another view of the object remains live.
+  static bool same_view(const WeakResultRef& known,
+                        const ResultRef& current) noexcept {
+    return current.impl_ && !known.impl_.owner_before(current.impl_) &&
+           !current.impl_.owner_before(known.impl_) &&
+           !known.captured_.owner_before(current.captured_) &&
+           !current.captured_.owner_before(known.captured_);
+  }
+  static std::shared_ptr<const CpuStorage> indexed_host_storage(
+      const ResultRef& sealed, std::uint32_t member, std::uint64_t tile);
+  // Charge the original Result root for one previously indexed binding
+  // lookup. The caller has already matched the same sealed publication.
+  static Status charge_binding_lookup(const ResultRef& result,
+                                      std::size_t rank);
+  struct SealedMember {
+    const TensorSpan* spans = nullptr;
+    std::size_t count = 0;
+    const TensorSpan* match(std::uint64_t index,
+                            const TileGrid& declared_grid) const noexcept;
+  };
+  // Borrow the immutable affine directory of this exact sealed revision.
+  // The caller must retain result for the duration of every directory read.
+  static SealedMember sealed_member(const ResultRef& result,
+                                    const ResultDescriptor& facts,
+                                    std::uint32_t member);
+  // Bind an exact tile of the current sealed snapshot. Other publications and
+  // earlier captures use the checked window path, including coverage clipping.
+  static Result<TensorSpan> binding_span(const ResultRef& result,
+                                         const ResultDescriptor& facts,
+                                         std::uint32_t member,
+                                         std::uint64_t index,
+                                         const Region& region,
+                                         bool* indexed = nullptr);
   static Result<TensorSpan> affine(const ResultTensorReadWindow& window);
   static Result<std::optional<TensorSpan>> input_view(
       const ResultTensorReadWindow& window, const FootprintLimits& limits);

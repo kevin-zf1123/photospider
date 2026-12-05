@@ -740,10 +740,10 @@ Result<MutableBuffer> Device::allocate(
   } while (
       !impl_->context->live_allocations.compare_exchange_weak(live, live + 1));
   owner->allocation_slot = true;
-  // Prefer a coherent device-local heap; the alternative is coherent host
-  // memory addressed by the GPU. Both remain native GPU allocations.
+  // Host reads of uncached device-local mappings can be very slow. Prefer
+  // coherent host-cached memory, with an uncached coherent fallback.
   auto code = VK_ERROR_FEATURE_NOT_PRESENT;
-  for (const bool local : {true, false}) {
+  for (const bool cached : {true, false}) {
     for (std::uint32_t t = 0; t < impl_->context->memory.memoryTypeCount; ++t) {
       const auto flags = impl_->context->memory.memoryTypes[t].propertyFlags;
       constexpr auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -755,8 +755,8 @@ Result<MutableBuffer> Device::allocate(
               impl_->context->memory
                   .memoryHeaps[impl_->context->memory.memoryTypes[t].heapIndex]
                   .size ||
-          static_cast<bool>(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) !=
-              local)
+          static_cast<bool>(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) !=
+              cached)
         continue;
       VkMemoryAllocateInfo info{};
       info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;

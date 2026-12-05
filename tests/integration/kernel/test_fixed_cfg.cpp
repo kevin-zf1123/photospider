@@ -289,9 +289,51 @@ int dense_boundaries() {
            ps::ErrorCode::InvalidArgument);
   return 0;
 }
-int dense_loop_and_fanout() {
+int dense_loop_and_fanout(const char* module, bool gpu_seed = false) {
   auto registry = std::make_shared<ps::OperationRegistry>();
-  PS_REQUIRE_OK(registry->register_operation(operation("seed", 0, 3)));
+  auto seed = operation("seed", 0, 3);
+  if (gpu_seed) {
+    seed.traits.supports_gpu = true;
+    seed.lower = [](const ps::OperationLowering& q) {
+      ps::OperationProgramBuilder builder(q);
+      auto task = builder.add_task(
+          "seed", "cfg-test",
+          {ps::physical::Backend::Gpu, ps::physical::Domain::Host, "test", {}},
+          {16, 0, 0});
+      if (!task.ok())
+        return ps::Result<ps::OperationProgram>(task.status());
+      auto written = builder.write_output(task.value(), 0, 0, 0);
+      if (!written.ok())
+        return ps::Result<ps::OperationProgram>(written);
+      return builder.finish();
+    };
+    seed.prepare_kernel = [](const auto&, const auto&, const auto&, const auto&,
+                             const ps_native_gpu_service_v2*) {
+      ps_prepared_kernel_v8 k{};
+      k.struct_size = sizeof(k);
+      k.abi_version = 8;
+      k.submit_gpu = [](const ps_kernel_invocation_v8* inv,
+                        const ps_kernel_completion_v8* completion) {
+        ps_kernel_submission_v8 accepted{};
+        if (inv->scratch_count != 1 || inv->scratch[0].bytes != 16 ||
+            !inv->scratch[0].allocation) {
+          accepted.status = ps::kernel_failure(ps::ErrorCode::Internal);
+          return accepted;
+        }
+        auto* scratch = static_cast<std::uint8_t*>(inv->scratch[0].allocation);
+        scratch[15] = 3;
+        static_cast<std::uint8_t*>(
+            inv->outputs[0].allocation)[inv->outputs[0].byte_offset] =
+            scratch[15];
+        accepted.accepted = 1;
+        const ps_kernel_status_v8 ok{};
+        completion->finish(completion->context, completion->key, &ok);
+        return accepted;
+      };
+      return ps::Result<ps_prepared_kernel_v8>(k);
+    };
+  }
+  PS_REQUIRE_OK(registry->register_operation(std::move(seed)));
   PS_REQUIRE_OK(registry->register_operation(operation("decrement", 1, 0)));
   PS_REQUIRE_OK(registry->register_operation(
       ps::test::fixed_fixture::operation("increment", 1)));
@@ -316,6 +358,8 @@ int dense_loop_and_fanout() {
   auto ir = compiler.bind_ir(source);
   PS_REQUIRE_OK(ir);
   ps::PlanningOptions options;
+  if (gpu_seed)
+    options.execution_mode = ps::ExecutionMode::NativeGpu;
   options.input_layouts["data"] = ps::physical::InputLayout::DenseHost;
   auto plan = compiler.plan(ir.value(), options);
   PS_REQUIRE_OK(plan);
@@ -333,13 +377,23 @@ int dense_loop_and_fanout() {
   PS_REQUIRE_OK(input);
   ps::ExecutionBindings bindings;
   bindings.inputs = {{"data", input.take_value()}};
-  ps::ExecutionContext context(registry);
+  ps::ExecutorRegistry providers;
+  if (module) {
+    PS_REQUIRE_OK(providers.load_plugin(module));
+  } else {
+    PS_REQUIRE_OK(providers.add_physical());
+  }
+  providers.freeze();
+  ps::ExecutionContext context(registry, {}, providers, "physical");
   auto prepared = context.prepare(plan.value());
   PS_REQUIRE_OK(prepared);
   auto run = context.submit(prepared.value(), bindings);
   PS_REQUIRE_OK(run);
   auto result = run.value().join();
   PS_REQUIRE_OK(result);
+  if (gpu_seed)
+    PS_CHECK(result.value().diagnostics.backends[1].completed == 1 &&
+             result.value().diagnostics.backends[0].completed == 12);
   PS_CHECK(result.value().diagnostics.activations == 5);
   PS_CHECK(result.value().diagnostics.completed_tasks == 13);
   PS_CHECK(result.value().diagnostics.retired_calls == 10);
@@ -349,10 +403,11 @@ int dense_loop_and_fanout() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   PS_CHECK(binding_tiles() == 0);
   PS_CHECK(dense_boundaries() == 0);
-  PS_CHECK(dense_loop_and_fanout() == 0);
+  PS_CHECK(dense_loop_and_fanout(argc == 2 ? argv[1] : nullptr) == 0);
+  PS_CHECK(dense_loop_and_fanout(argc == 2 ? argv[1] : nullptr, true) == 0);
   auto registry = std::make_shared<ps::OperationRegistry>();
   PS_REQUIRE_OK(registry->register_operation(operation("seed3", 0, 3)));
   PS_REQUIRE_OK(registry->register_operation(operation("seed1", 0, 1)));

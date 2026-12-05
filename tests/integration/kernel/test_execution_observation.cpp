@@ -9,6 +9,7 @@
 #include "photospider/execution/execution.hpp"
 #include "plugins/executors/physical/cpu_workers.hpp"
 #include "plugins/executors/physical/diagnostics.hpp"
+#include "plugins/executors/physical/fair_admission.hpp"
 #include "plugins/executors/physical/physical_context.hpp"
 #include "support/fixed_operation_fixture.hpp"
 
@@ -214,7 +215,9 @@ int context_metadata() {
   auto lease = reserved.take_value();
   const auto baseline = root.statistics().allocated_metadata_bytes;
   {
-    execution_internal::CpuWorkers workers(2, 19, lease);
+    execution_internal::FairAdmission admission;
+    const std::atomic<std::uint32_t> active{1};
+    execution_internal::CpuWorkers workers(2, 19, lease, admission, active);
     PS_CHECK(root.statistics().allocated_metadata_bytes >=
              baseline + 19 * sizeof(execution_internal::CpuWork) +
                  2 * sizeof(std::thread));
@@ -504,12 +507,17 @@ int concurrent_metadata_and_context_wait() {
     PS_CHECK(queued.cpu_queue_wait_ns > 0 && credit.context_wait_ns > 0 &&
              credit.lane_wait_ns == 0 && credit.scratch_capacity_wait_ns == 0);
   }
-  PS_CHECK(wait_until([&] {
-    std::uint64_t total = 0;
+  const auto run_metadata = [&] {
+    std::uint64_t bytes = 0;
     for (const auto& observation : observations)
-      total += observation.snapshot().metadata.allocated_bytes;
-    return total == root.statistics().allocated_metadata_bytes;
-  }));
+      bytes += observation.snapshot().metadata.allocated_bytes;
+    return bytes;
+  };
+  // All exports retain the same geometry allocated during prepare. Only the
+  // per-Run owners are attributed to their respective observations.
+  const auto total = root.statistics().allocated_metadata_bytes;
+  PS_CHECK(total > run_metadata());
+  const auto shared_geometry = total - run_metadata();
   const auto before = observations[0].snapshot().metadata;
   const auto untouched = observations[1].snapshot().metadata;
   std::thread release(
@@ -519,7 +527,10 @@ int concurrent_metadata_and_context_wait() {
            before.allocated_bytes);
   PS_CHECK(observations[1].snapshot().metadata.allocated_bytes ==
            untouched.allocated_bytes);
+  PS_CHECK(root.statistics().allocated_metadata_bytes ==
+           shared_geometry + run_metadata());
   exports = {};
+  PS_CHECK(root.statistics().allocated_metadata_bytes == run_metadata());
   observations = {};
   PS_CHECK(root.statistics().allocated_metadata_bytes == 0);
   return 0;

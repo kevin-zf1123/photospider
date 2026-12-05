@@ -5,12 +5,14 @@
 
 #include "photospider/execution/execution.hpp"
 #include "photospider/plugin/executor_module_api.h"
+#include "sdk/execution/checked_host_bindings.hpp"
 namespace ps::executor_sdk {
 struct Environment {
   std::shared_ptr<OperationRegistry> operations;
   ExecutionContextConfig config;
   ResourceBudget budget;
   std::shared_ptr<const void> module;
+  mutable std::weak_ptr<HostInputCache> host_input_cache;
 };
 // Kept separately from the submission so a completed Run never retains
 // input Results or the observer merely to preserve its terminal failure.
@@ -34,6 +36,9 @@ struct Submission : std::enable_shared_from_this<Submission> {
   CancellationToken cancellation;
   ExecutionOptions options;
   std::shared_ptr<ObserverDelivery> delivery;
+  // Written synchronously by the built-in provider on an eligible cache miss.
+  mutable CheckedHostBindings checked_inputs;
+  bool collect_host_bindings = false;
 };
 struct PhysicalHostServices {
   const Environment& (*environment)(const void*);
@@ -42,7 +47,9 @@ struct PhysicalHostServices {
   void (*result)(void*, ExecutionResult&&);
 };
 void bind_plan_services(ps_executor_plan_v1* plan);
-Status validate_bindings(const ExecutionPlan&, const ExecutionBindings&);
+Status validate_bindings(const ExecutionPlan&, const ExecutionBindings&,
+                         const ResourceBudget&,
+                         CheckedHostBindings* receipt = nullptr);
 Status validate_exports(const ExecutionPlan&, const CallRecord&);
 Status validate_results(const ExecutionPlan&, const ExecutionResult&);
 void bind_data_services(ps_executor_host_v1* host);

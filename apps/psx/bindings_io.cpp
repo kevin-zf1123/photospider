@@ -14,7 +14,8 @@
 namespace ps::tools::psx {
 ExecutionBindings read_bindings(const std::string& manifest,
                                 const ExecutionPlan& plan, Files* files,
-                                const ResourceBudget& root) {
+                                const ResourceBudget& root,
+                                bool pack_spatial_fixtures) {
   ExecutionBindings result;
   if (manifest.empty()) {
     if (!plan.input_declarations().empty())
@@ -129,6 +130,31 @@ ExecutionBindings read_bindings(const std::string& manifest,
         for (std::size_t axis = 0; compatible && axis < shape.size(); ++axis)
           compatible = dimensions[axis].extent == 1 ||
                        compiled.strides[axis] == layout.byte_strides[axis];
+        if (!compatible && pack_spatial_fixtures && spec.layout.spatial &&
+            tile.domain == physical::Domain::Host) {
+          // The source file is logical C-order. Place each sample at its
+          // canonical planar offset, including the pitch of clipped edge tiles.
+          auto buffer = take(
+              root.allocator().allocate_aligned(tile.bytes, tile.alignment));
+          for (std::uint64_t sample = 0; sample < tile_size / width; ++sample) {
+            std::uint64_t src = 0, dest = 0;
+            for (std::size_t axis = 0; axis < shape.size(); ++axis) {
+              src += strides[axis] * at[axis];
+              dest +=
+                  compiled.strides[axis] * (at[axis] - dimensions[axis].offset);
+            }
+            std::memcpy(buffer.data() + dest, bytes.data() + src, width);
+            for (std::size_t axis = shape.size(); axis-- > 0;) {
+              if (++at[axis] <
+                  dimensions[axis].offset + dimensions[axis].extent)
+                break;
+              at[axis] = dimensions[axis].offset;
+            }
+          }
+          check(builder.publish_planar_tile(slot, box, plan.tile_extent(),
+                                            std::move(buffer).freeze()));
+          continue;
+        }
         if (!compatible)
           throw ToolError(
               "raw-le binding requires a dense Host input tile layout", 1,

@@ -381,6 +381,8 @@ Status register_filters(OperationRegistry* registry) {
       check(registry->register_operation(make_coefficients(
           std::string("filter.gaussian_coefficients") + suffix, profile)));
     }
+    check(registry->register_operation(make_gaussian_filter_fast()));
+    check(registry->register_operation(make_gaussian_coefficients_fast()));
     check(registry->register_operation(make_smaa()));
     check(registry->register_operation(make_hysteresis()));
     check(registry->register_operation(make_nms()));

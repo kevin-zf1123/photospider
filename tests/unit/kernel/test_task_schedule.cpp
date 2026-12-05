@@ -63,8 +63,8 @@ int main() {
   PS_CHECK(old && young && old->task == 0 && young->task == 2);
   PS_REQUIRE_OK(
       failed.complete(young->key, {ps::ErrorCode::OperationFailed, "young"}));
-  PS_CHECK(failed.failure_cut() == 2 &&
-           failed.state(effect) == TaskState::Skipped);
+  PS_CHECK(failed.failure_cut() == 2 && failed.skipped_count() == 1 &&
+           failed.skipped_task(0) == effect);
   PS_REQUIRE_OK(failed.complete(old->key, {}));
   auto earlier = failed.issue_next(Backend::Cpu);
   PS_CHECK(earlier && earlier->task == 1);
@@ -78,7 +78,7 @@ int main() {
   PS_CHECK(retired && retired->state == CallState::Failed &&
            retired->failed_task == 1);
   PS_CHECK(!failed.retire_next() && failed.settled_status().message == "old");
-  PS_CHECK(failed.skipped() == std::vector<Id>({effect}));
+  PS_CHECK(failed.skipped_count() == 1 && failed.skipped_task(0) == effect);
 
   // All accepted siblings drain; the smallest actually failed TaskId wins.
   auto siblings = program(2);
@@ -95,7 +95,8 @@ int main() {
   PS_CHECK(slow && fast && accepted_young && accepted_young->task == 3);
   PS_REQUIRE_OK(
       group.complete(fast->key, {ps::ErrorCode::OperationFailed, "fast"}));
-  PS_CHECK(group.state(blocked) == TaskState::Skipped && !group.retire_next());
+  PS_CHECK(group.skipped_count() == 1 && group.skipped_task(0) == blocked &&
+           !group.retire_next());
   PS_REQUIRE_OK(
       group.complete(slow->key, {ps::ErrorCode::OperationFailed, "slow"}));
   retired = group.retire_next();
@@ -103,7 +104,7 @@ int main() {
   PS_CHECK(!group.drained() && group.inflight() == 1);
   PS_REQUIRE_OK(group.complete(accepted_young->key, {}));
   PS_CHECK(group.settled_status().message == "slow");
-  PS_CHECK(group.failure(blocked).ok());
+  PS_CHECK(group.retirement_failure().message == "slow");
 
   // Effects wait for the retirement head without preventing younger pure work.
   auto effects = program(3);
@@ -141,7 +142,8 @@ int main() {
   cancelled.abort({ps::ErrorCode::OperationFailed, "observer"});
   cancelled.abort({ps::ErrorCode::BackendUnavailable, "device"});
   PS_CHECK(!cancelled.issue_next(Backend::Cpu) && !cancelled.retire_next());
-  PS_CHECK(cancelled.skipped() == std::vector<Id>({1, 3, 4}));
+  PS_CHECK(cancelled.skipped_count() == 3 && cancelled.skipped_task(0) == 1 &&
+           cancelled.skipped_task(1) == 3 && cancelled.skipped_task(2) == 4);
   PS_REQUIRE_OK(
       cancelled.complete(a->key, {ps::ErrorCode::OperationFailed, "kernel"}));
   PS_REQUIRE_OK(cancelled.complete(b->key, {}));
@@ -150,7 +152,7 @@ int main() {
   PS_CHECK(cancelled.settled_status().code == ps::ErrorCode::Stale);
   cancelled.abort({ps::ErrorCode::Cancelled, "user"});
   PS_CHECK(cancelled.settled_status().code == ps::ErrorCode::Cancelled);
-  PS_CHECK(cancelled.failure(0).message == "kernel");
+  PS_CHECK(cancelled.retirement_failure().message == "kernel");
 
   // Inline completion uses an already armed identity. Duplicate/stale events
   // neither decrement counters twice nor settle another submitted task.
@@ -203,7 +205,8 @@ int main() {
   PS_CHECK(a && b && a->task == copy0 && b->task == copy1);
   PS_REQUIRE_OK(
       imports.complete(b->key, {ps::ErrorCode::OperationFailed, "second"}));
-  PS_CHECK(imports.state(copy2) == TaskState::Skipped && !imports.drained());
+  PS_CHECK(imports.skipped_count() == 1 && imports.skipped_task(0) == copy2 &&
+           !imports.drained());
   PS_CHECK(!imports.issue_next(Backend::Cpu) && !imports.retire_next());
   PS_REQUIRE_OK(
       imports.complete(a->key, {ps::ErrorCode::OperationFailed, "first"}));

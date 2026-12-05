@@ -15,6 +15,7 @@
 
 #include "photospider/compiler/compiler.hpp"
 #include "photospider/execution/execution.hpp"
+#include "sdk/operation/kernel_preparation_workspace.hpp"
 #include "support/status_check.hpp"
 
 namespace {
@@ -315,6 +316,139 @@ int compiled_reuse() {
   }
   PS_CHECK(counts->destroyed == 1 && counts->released == 2 &&
            !counts->invalid_release);
+  return 0;
+}
+int preparation_workspace_lifetime() {
+  auto counts = std::make_shared<Counts>();
+  auto operations = registry(counts);
+  auto op = take(operations->prepare_operation("test.prepared", metadata(),
+                                               parameters(true)));
+  auto other = take(operations->prepare_operation("test.prepared", metadata(),
+                                                  parameters(false)));
+  ResourceBudget root;
+  TileRequest request;
+  request.members[0] = take(TileSet::range(ResourceBudget{}, 0, 1));
+  auto lowered =
+      take(op->lower({request, request}, 1, physical::Backend::Cpu, {}));
+  PS_CHECK(lowered.program.tasks.size() == 2);
+  auto a = std::make_shared<int>(1), b = std::make_shared<int>(2);
+  std::weak_ptr<int> first_device = a, second_device = b;
+  int same_address = 0;
+  PreparedKernel first, second, third;
+  const auto initial = root.statistics().live.values;
+  {
+    plugin_internal::KernelPreparationWorkspace batch(lowered.program, root);
+    auto owner_a = std::shared_ptr<const void>(a, &same_address);
+    auto owner_b = std::shared_ptr<const void>(b, &same_address);
+    first = take(batch.prepare(*op, 0, lowered.outputs, nullptr, owner_a));
+    PS_CHECK(batch.prepare(*op, 0, {}, nullptr, owner_a).status().code ==
+             ErrorCode::TypeMismatch);
+    PS_REQUIRE_OK(batch.prepare(*op, 0, lowered.outputs, nullptr, owner_a));
+    second = take(batch.prepare(*op, 1, lowered.outputs, nullptr, owner_b));
+    PS_CHECK(batch.prepare(*other, 0, lowered.outputs).status().code ==
+             ErrorCode::TypeMismatch);
+    third = take(batch.prepare(*op, 0, lowered.outputs, nullptr, owner_b));
+  }
+  a.reset();
+  b.reset();
+  PS_CHECK(!first_device.expired() && !second_device.expired());
+  first = {};
+  PS_CHECK(first_device.expired() && !second_device.expired());
+  second = {};
+  PS_CHECK(!second_device.expired());
+  third = {};
+  PS_CHECK(second_device.expired() && root.statistics().live.values == initial);
+  PS_CHECK(counts->linked == 4 && counts->released == 4 &&
+           !counts->invalid_release);
+  return 0;
+}
+int validated_cpu_binding() {
+  using namespace plugin_internal;  // NOLINT(build/namespaces)
+  auto counts = std::make_shared<Counts>();
+  auto op = definition(counts);
+  int family = 0;
+  const char families[2] = {};
+  bool wrong_entry = false;
+  int validated = 0;
+  op.prepare_kernel_v9 = [&](const auto&, const auto&,
+                             const KernelPreparation& query, const auto&,
+                             const auto*) -> Result<ps_prepared_kernel_v9> {
+    ++validated;
+    const auto& schema = query.inputs[0].result_schema;
+    auto grid = preparation_grid(query, schema, 0);
+    if (!grid.ok() || grid.value().tile_extent() != query.tile_extent ||
+        query.writes[0].port != 0 || preparation_grid(query, schema, 1).ok())
+      return Result<ps_prepared_kernel_v9>(
+          Status{ErrorCode::TypeMismatch, "invalid task signature"});
+    ps_prepared_kernel_v9 raw{};
+    raw.struct_size = sizeof(raw);
+    raw.abi_version = 9;
+    raw.invoke_cpu = [](const ps_kernel_invocation_v9*,
+                        ps_kernel_status_v8* s) { *s = {}; };
+    if (auto prior = previous_cpu_binding(query, families + family)) {
+      raw.context = prior;
+      raw.release = release_borrowed_cpu;
+      if (wrong_entry)
+        raw.invoke_cpu = nullptr;
+    } else {
+      raw.context =
+          new Kernel(static_cast<const Program*>(query.static_state), 0);
+      raw.release = [](const void* p) { delete static_cast<const Kernel*>(p); };
+      ++counts->linked;
+    }
+    return Result<ps_prepared_kernel_v9>(raw);
+  };
+  OperationRegistry registry;
+  check(registry.register_operation(std::move(op)));
+  check(registry.freeze());
+  auto operation = take(registry.prepare_operation("test.prepared", metadata(),
+                                                   parameters(true)));
+  TileRequest request;
+  request.members[0] = take(TileSet::range(ResourceBudget{}, 0, 1));
+  auto lowered =
+      take(operation->lower({request, {}}, 1, physical::Backend::Cpu, {}));
+  lowered.program.kernels.at(lowered.program.tasks.at(0).kernel).abi_version =
+      9;
+  ResourceLimits limits;
+  limits.capacity[ResourceKind::Host] = 65536;
+  limits.capacity[ResourceKind::Metadata] = 65536;
+  ResourceBudget root(limits);
+  const auto initial = root.statistics().live.values;
+  PreparedKernel owner, alias;
+  {
+    KernelPreparationWorkspace batch(lowered.program, root);
+    owner = take(batch.prepare(*operation, 0, lowered.outputs));
+    const auto retained = root.statistics().live.values;
+    alias = take(batch.prepare(*operation, 0, lowered.outputs));
+    PS_CHECK(root.statistics().live.values == retained && counts->linked == 1);
+    const auto headroom = root.available_capacity()[ResourceKind::Host] -
+                          ResourceBudget::lease_metadata_bytes();
+    auto pressure =
+        take(root.reserve(ResourceCapacity::host(headroom, headroom)));
+    PS_REQUIRE_OK(batch.prepare(*operation, 0, lowered.outputs));
+    family = 1;
+    PS_CHECK(batch.prepare(*operation, 0, lowered.outputs).status().code ==
+             ErrorCode::ResourceExhausted);
+    PS_CHECK(counts->linked == 2 && counts->released == 1);
+    pressure = {};
+    family = 0;
+    wrong_entry = true;
+    PS_CHECK(batch.prepare(*operation, 0, lowered.outputs).status().code ==
+             ErrorCode::InvalidArgument);
+    wrong_entry = false;
+    PS_CHECK(batch.prepare(*operation, 0, {}).status().code ==
+             ErrorCode::TypeMismatch);
+    PS_REQUIRE_OK(batch.prepare(*operation, 0, lowered.outputs));
+    family = 1;
+    PS_REQUIRE_OK(batch.prepare(*operation, 0, lowered.outputs));
+    PS_CHECK(counts->linked == 3 && validated == 8);
+  }
+  PS_CHECK(counts->released == 2);
+  owner = {};
+  PS_CHECK(counts->released == 2);
+  alias = {};
+  PS_CHECK(counts->released == 3 && !counts->invalid_release &&
+           root.statistics().live.values == initial);
   return 0;
 }
 int static_snapshot_and_lifetime() {
@@ -651,6 +785,8 @@ int floating_owner_restoration() {
 
 }  // namespace
 int main() {
+  PS_CHECK(preparation_workspace_lifetime() == 0);
+  PS_CHECK(validated_cpu_binding() == 0);
   PS_CHECK(floating_owner_restoration() == 0);
   PS_CHECK(compiled_reuse() == 0);
   PS_CHECK(static_snapshot_and_lifetime() == 0);

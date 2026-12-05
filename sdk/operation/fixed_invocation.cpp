@@ -10,8 +10,20 @@
 
 #include "photospider/core/callback_environment.hpp"
 #include "photospider/core/resource_observation.hpp"
+#include "photospider/plugin/work_credit_service.hpp"
+#include "sdk/operation/benchmark_cpu_entry.hpp"
 
 namespace ps {
+ps_kernel_status_v8 plugin_internal::WorkCreditService::dispatch_v1(
+    void* context, std::uint64_t amount, std::uint64_t stages) noexcept {
+  const auto& service = *static_cast<const WorkCreditService*>(context);
+  if (service.cancelled())
+    return kernel_failure(ErrorCode::Cancelled, "Run cancelled",
+                          FailureReason::Cancelled);
+  if (amount && !stages && service.balance->take(amount))
+    return {};
+  return service.after_miss.consume(service.after_miss.context, amount, stages);
+}
 // Direct enum conversions below require identical public C and C++ codes.
 static_assert(static_cast<std::uint32_t>(ErrorCode::Ok) == PS_KERNEL_OK_V8);
 static_assert(static_cast<std::uint32_t>(ErrorCode::InvalidArgument) ==
@@ -145,6 +157,14 @@ struct PreparedKernel::State final {
     }
   }
 };
+
+benchmark_internal::CpuEntry benchmark_internal::CpuEntry::from(
+    const PreparedKernel& kernel) noexcept {
+  if (!kernel.state_)
+    return {};
+  return {kernel.state_->kernel.invoke_cpu,
+          kernel.state_->work_kernel.invoke_cpu};
+}
 
 Result<PreparedKernel> PreparedKernel::adopt(ps_prepared_kernel_v8 kernel,
                                              std::shared_ptr<const void> owners,

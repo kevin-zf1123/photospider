@@ -10,6 +10,9 @@
 struct ps_native_gpu_service_v2;
 
 namespace ps {
+namespace benchmark_internal {
+struct CpuEntry;
+}
 /** @brief Convert a bounded kernel status to the owning host diagnostic.
  * Invalid codes or unterminated messages become Internal. May allocate the
  * host string; use only on the coordinator, never inside completion callbacks.
@@ -99,6 +102,7 @@ class PHOTOSPIDER_API PreparedKernel final {
       const ps_kernel_completion_v8& completion) const noexcept;
 
  private:
+  friend struct benchmark_internal::CpuEntry;
   struct State;
   explicit PreparedKernel(std::shared_ptr<const State> state)
       : state_(std::move(state)) {}

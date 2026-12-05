@@ -12,6 +12,7 @@ proposed_operation_keys:
 - filter.gaussian_coefficients_strict
 - filter.gaussian_coefficients_accelerated_apple_silicon
 - filter.gaussian_coefficients_accelerated_x86_64
+- filter.gaussian_coefficients_fast
 numeric_reference: B
 oracle_scope: mathematical_reference
 research_sources:
@@ -26,7 +27,7 @@ Inherits [FIL-04](FIL-04_contract.md), the [FILTER common contract](FILTER_commo
 
 ## Interface
 
-Operation keys: `filter.gaussian_coefficients_strict`, `filter.gaussian_coefficients_accelerated_apple_silicon`, `filter.gaussian_coefficients_accelerated_x86_64`.
+Operation keys: `filter.gaussian_coefficients_strict`, `filter.gaussian_coefficients_accelerated_apple_silicon`, `filter.gaussian_coefficients_accelerated_x86_64`, `filter.gaussian_coefficients_fast`.
 
 There is no dynamic data input. Outputs `kernel_x` and `kernel_y` are Float64 vectors of lengths `2*radius_x+1` and `2*radius_y+1`.
 
@@ -36,9 +37,15 @@ Require finite `sigma_x` and `sigma_y` with values ≥0, integer `radius_x` and 
 
 ## Mathematics
 
+### Baked64 profiles
+
 For each axis, `g_s[j]=RN64(exp(-j²/(2*s²)))` for `j=-r…r`; when `s=0`, the kernel is `[1]`. The center is exactly 1. Mirrored positions reuse identical bits. Return unnormalized coefficients; do not form and re-round the outer product of two already rounded kernels.
 
 There is no source-data input; descriptors and static parameters determine every output. Each coefficient depends on its axis sigma and radius. Each coefficient is the correctly rounded RN64 value; tiny coefficients may underflow to positive zero.
+
+### Native fast profile
+
+`filter.gaussian_coefficients_fast` uses the parameters and ports above. The native profile returns the two unnormalized Float64 vectors. For distance `d = abs(j)`, the center value is exactly one. At positive distances compute `z = double(d) / sigma` and `exp((-0.5 * z) * z)` in binary64 using the native exponential. Both sides use the same distance and have identical bits. Ordinary binary64 overflow of the quotient and underflow of the exponential are permitted.
 
 ## Acceptance
 

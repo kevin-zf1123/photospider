@@ -69,7 +69,10 @@ photospider_add_kernel_test(test_physical_compiler Photospider::kernel tests/uni
 photospider_add_kernel_test(test_fixed_resources Photospider::kernel tests/unit/kernel/test_fixed_resources.cpp)
 photospider_add_kernel_test(test_task_schedule photospider_internal_kernel tests/unit/kernel/test_task_schedule.cpp)
 target_include_directories(test_task_schedule PRIVATE src/lib)
-photospider_add_kernel_test(test_fair_admission photospider_internal_kernel tests/unit/kernel/test_fair_admission.cpp)
+photospider_add_kernel_test(test_range_schedule Photospider::data
+  tests/unit/kernel/test_range_schedule.cpp plugins/executors/physical/task_schedule.cpp)
+photospider_add_kernel_test(test_fair_admission Photospider::data tests/unit/kernel/test_fair_admission.cpp
+  plugins/executors/physical/cpu_workers.cpp)
 target_include_directories(test_fair_admission PRIVATE src/lib)
 photospider_add_kernel_test(test_physical_cpu_schedule photospider_internal_kernel tests/integration/kernel/test_physical_cpu_schedule.cpp)
 target_include_directories(test_physical_cpu_schedule PRIVATE src/lib)

@@ -1,7 +1,9 @@
 #include "sdk/execution/provider.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 #include "cache_build_identity.hpp"  // NOLINT(build/include_subdir)
@@ -60,8 +62,16 @@ ps_kernel_status_v8 create(void*, const ps_executor_host_v1* h,
       return Status{ErrorCode::TypeMismatch, "missing physical SDK services"};
     auto* host = static_cast<const PhysicalHostServices*>(extension);
     const auto& e = host->environment(h->handle);
-    *out = own(PhysicalOwner{host, std::make_unique<PhysicalExecutionContext>(
-                                       e.operations, e.config, e.budget)});
+    const char* reuse = std::getenv("PHOTOSPIDER_PHYSICAL_REUSE_BINDINGS");
+    if (reuse && std::string_view(reuse) != "1" &&
+        std::string_view(reuse) != "0")
+      return Status{ErrorCode::InvalidArgument,
+                    "physical input reuse must be 0 or 1"};
+    auto context = std::make_unique<PhysicalExecutionContext>(
+        e.operations, e.config, e.budget);
+    if (!reuse || std::string_view(reuse) == "1")
+      e.host_input_cache = context->input_cache();
+    *out = own(PhysicalOwner{host, std::move(context)});
     return Status{};
   });
 }
@@ -83,7 +93,10 @@ ps_kernel_status_v8 submit(void* c, void* prep,
     // Allocate the external Run owner before issuing asynchronous work.
     auto run = std::make_unique<PhysicalRun>();
     auto result = ref<PhysicalOwner>(c)->submit(
-        ref<PhysicalPreparedPlan>(prep), s.bindings, s.cancellation, s.options);
+        ref<PhysicalPreparedPlan>(prep), s.bindings, s.cancellation, s.options,
+        (s.collect_host_bindings || s.checked_inputs.program)
+            ? &s.checked_inputs
+            : nullptr);
     if (result.ok()) {
       run->host = ref<PhysicalOwner>(c).host;
       run->handle = result.take_value();

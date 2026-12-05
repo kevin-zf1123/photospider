@@ -38,7 +38,7 @@ if(PHOTOSPIDER_BUILD_COMPILER)
   list(APPEND _ps_tools psc)
 endif()
 if(PHOTOSPIDER_BUILD_EXECUTOR)
-  add_library(photospider_psx STATIC apps/psx/options.cpp apps/psx/driver.cpp apps/psx/bindings_io.cpp)
+  add_library(photospider_psx STATIC apps/psx/callers.cpp apps/psx/compiled.cpp apps/psx/options.cpp apps/psx/driver.cpp apps/psx/bindings_io.cpp)
   add_library(photospider_result_files STATIC apps/psx/result_export.cpp)
   add_library(Photospider::result_files ALIAS photospider_result_files)
   set_target_properties(photospider_result_files PROPERTIES EXPORT_NAME result_files POSITION_INDEPENDENT_CODE ON)
@@ -60,6 +60,65 @@ foreach(_tool IN LISTS _ps_tools)
   target_link_libraries(${_tool} PRIVATE photospider_${_tool})
   install(TARGETS ${_tool} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endforeach()
+if(TARGET psx)
+  target_include_directories(photospider_psx PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+if(TARGET psx AND UNIX)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  set(_aot_dir "${CMAKE_CURRENT_BINARY_DIR}/aot")
+  export(EXPORT PhotospiderTargets FILE "${_aot_dir}/kernel.cmake" NAMESPACE Photospider::)
+  export(TARGETS photospider_psx FILE "${_aot_dir}/runtime.cmake" NAMESPACE Photospider::)
+  target_compile_definitions(photospider_psx PRIVATE
+    PSX_AOT_PYTHON="${Python3_EXECUTABLE}"
+    PSX_AOT_BUILDER="${CMAKE_CURRENT_SOURCE_DIR}/apps/psx/build_plan.py"
+    PSX_AOT_CONFIG="${_aot_dir}/toolchain-$<CONFIG>.txt")
+  set(_aot_files "")
+  foreach(_lib IN ITEMS photospider_psx photospider_result_files photospider_cli_common
+      photospider_cli_json photospider_execution_default photospider_execution
+      photospider_executor_physical photospider_program photospider_plugin_host
+      photospider_operation_runtime photospider_model photospider_data
+      photospider_ops_runtime photospider_ops_sdk photospider_color_engine photospider_metal_host)
+    if(TARGET ${_lib} AND (NOT _lib STREQUAL "photospider_ops_sdk" OR PHOTOSPIDER_BUILD_OPS))
+      string(APPEND _aot_files "$<TARGET_FILE:${_lib}>\n")
+    endif()
+  endforeach()
+  # Reproduce the outer C++/link configuration before the child project()
+  # probes the ABI. Bracket arguments preserve list separators and flag quotes.
+  set(_aot_cache_vars CMAKE_MAKE_PROGRAM CMAKE_CONFIGURATION_TYPES
+      CMAKE_OSX_ARCHITECTURES CMAKE_OSX_SYSROOT CMAKE_OSX_DEPLOYMENT_TARGET
+      CMAKE_SYSROOT CMAKE_SYSROOT_COMPILE CMAKE_SYSROOT_LINK
+      CMAKE_CXX_COMPILER_TARGET CMAKE_CXX_COMPILER_EXTERNAL_TOOLCHAIN
+      CMAKE_CXX_COMPILER_ARG1 CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
+      CMAKE_CXX_COMPILER_LAUNCHER CMAKE_CXX_LINKER_LAUNCHER
+      CMAKE_POSITION_INDEPENDENT_CODE)
+  set(_aot_configs ${CMAKE_CONFIGURATION_TYPES} ${CMAKE_BUILD_TYPE})
+  foreach(_cfg IN LISTS _aot_configs)
+    string(TOUPPER "${_cfg}" _upper)
+    list(APPEND _aot_cache_vars CMAKE_CXX_FLAGS_${_upper} CMAKE_EXE_LINKER_FLAGS_${_upper})
+  endforeach()
+  set(_aot_toolchain "")
+  if(CMAKE_TOOLCHAIN_FILE)
+    get_filename_component(_aot_toolchain "${CMAKE_TOOLCHAIN_FILE}" REALPATH BASE_DIR "${CMAKE_BINARY_DIR}")
+    if(NOT EXISTS "${_aot_toolchain}")
+      get_filename_component(_aot_toolchain "${CMAKE_TOOLCHAIN_FILE}" REALPATH BASE_DIR "${CMAKE_SOURCE_DIR}")
+    endif()
+  endif()
+  set(_aot_initial_cache "")
+  foreach(_var IN LISTS _aot_cache_vars)
+    if(DEFINED ${_var})
+      set(_eq "=")
+      string(FIND "${${_var}}" "]${_eq}]" _pos)
+      while(NOT _pos EQUAL -1)
+        string(APPEND _eq "=")
+        string(FIND "${${_var}}" "]${_eq}]" _pos)
+      endwhile()
+      string(APPEND _aot_initial_cache "set(${_var} [${_eq}[${${_var}}]${_eq}] CACHE STRING \"Inherited from psx\" FORCE)\n")
+    endif()
+  endforeach()
+  file(WRITE "${_aot_dir}/initial-cache.cmake" "${_aot_initial_cache}")
+  file(GENERATE OUTPUT "${_aot_dir}/toolchain-$<CONFIG>.txt" CONTENT
+    "${CMAKE_COMMAND}\n${CMAKE_CXX_COMPILER}\n${CMAKE_GENERATOR}\n${CMAKE_CURRENT_SOURCE_DIR}\n$<CONFIG>\n${_aot_toolchain}\n${_aot_files}")
+endif()
 if(BUILD_TESTING AND TARGET psc AND TARGET psx)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_library(cli_resource_fixture MODULE tests/fixtures/cli_resource_fixture.cpp)
@@ -79,4 +138,18 @@ if(BUILD_TESTING AND TARGET psx AND TARGET Photospider::compiler_default)
   target_link_libraries(test_cli_io PRIVATE photospider_psx Photospider::compiler_default)
   target_include_directories(test_cli_io PRIVATE third_party/yyjson)
   add_test(NAME test_cli_io COMMAND test_cli_io)
+endif()
+
+if(TARGET photospider_psc AND TARGET photospider_psx AND PHOTOSPIDER_BUILD_OPS)
+  add_executable(executor_benchmark EXCLUDE_FROM_ALL
+    apps/benchmark/executor_benchmark.cpp
+    apps/benchmark/bound_host_call.cpp)
+  if(APPLE AND PHOTOSPIDER_ENABLE_METAL)
+    target_sources(executor_benchmark PRIVATE apps/benchmark/direct_metal_perlin.cpp)
+    target_compile_definitions(executor_benchmark PRIVATE PHOTOSPIDER_BENCH_METAL=1)
+    target_link_libraries(executor_benchmark PRIVATE Photospider::executor_physical)
+  endif()
+  target_include_directories(executor_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(executor_benchmark PRIVATE photospider_psc
+    photospider_psx photospider_ops photospider_cli_common photospider_cli_json)
 endif()

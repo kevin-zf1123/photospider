@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -8,6 +9,7 @@
 
 #include "photospider/compiler/physical_program.hpp"
 #include "photospider/core/resource_observation.hpp"
+#include "plugins/executors/physical/compiled_plan.hpp"
 
 namespace ps::execution_internal {
 enum class TaskState : std::uint8_t {
@@ -30,6 +32,13 @@ struct CompletionKey final {
 struct Submission final {
   CompletionKey key;
   physical::Id task = physical::none;
+  ReadyWait wait;
+};
+struct CpuPacket final {
+  const physical::Id* tasks = nullptr;
+  CompletionKey first;
+  std::size_t count = 0;
+  ReadyWait wait;
 };
 struct CallRetirement final {
   std::uint64_t sequence = 0, activation = 0, source_call = 0;
@@ -50,15 +59,19 @@ struct CallRetirement final {
  */
 class TaskSchedule final {
  public:
+  // compact_range requires one ordered, independent CPU call spanning all
+  // tasks.
   TaskSchedule(const physical::Program& program, physical::Id block,
                std::uint64_t run, std::uint64_t activation,
                std::uint64_t first_submission = 0,
-               std::uint64_t first_sequence = 0, ResourceLease metadata = {});
-  /** @brief Capacity of scheduler arrays and bounded task failure messages.
+               std::uint64_t first_sequence = 0, ResourceLease metadata = {},
+               bool compact_range = false,
+               const CompiledPlanCode* code = nullptr);
+  /** @brief Capacity of scheduler arrays and bounded failure messages.
    * Used by Run admission before constructing a block activation.
    */
   static std::uint64_t metadata_bytes(const physical::Program& program,
-                                      physical::Id block);
+                                      physical::Id block, bool compact_range);
   TaskSchedule(const TaskSchedule&) = delete;
   TaskSchedule& operator=(const TaskSchedule&) = delete;
   /** @brief Check eligibility without arming work; discard stale ready entries.
@@ -66,8 +79,10 @@ class TaskSchedule final {
    */
   bool has_ready(physical::Backend backend);
   physical::Id next_ready(physical::Backend backend) {
-    return has_ready(backend) ? ready_[static_cast<unsigned>(backend)].front()
-                              : physical::none;
+    if (!has_ready(backend))
+      return physical::none;
+    return ordered_cpu_ ? block_.tasks[cursor_]
+                        : ready_[static_cast<unsigned>(backend)].front();
   }
   /** @brief Arm one eligible task before calling the backend submit function.
    * Caller must already own its resource/queue credit and completion slot.
@@ -75,6 +90,15 @@ class TaskSchedule final {
    * work completes only after quiescence. Inline backend completion is legal.
    */
   std::optional<Submission> issue_next(physical::Backend backend);
+  // Packet-size hint. A failure can leave skipped entries in the ready heap.
+  std::size_t queued_cpu_tasks() const noexcept {
+    return ordered_cpu_ ? block_.tasks.size() - cursor_ : ready_[0].size();
+  }
+  bool ordered_cpu() const noexcept { return ordered_cpu_; }
+  // Arm a prefix of the independent call in a single FIFO admission. A
+  // concurrent work-budget rejection stops the prefix at its next member.
+  CpuPacket issue_cpu_packet(std::size_t limit,
+                             const std::atomic<bool>& rejected);
   /** @brief Accept exactly one terminal event for an armed submission.
    * Invalid keys/state abort with Internal, without settling another task.
    * Status is copied into preallocated state; failure never enables successors.
@@ -95,21 +119,24 @@ class TaskSchedule final {
   std::optional<CallRetirement> retire_next();
   /** @brief Newly skipped IDs append once; caller tracks a consumption cursor.
    */
-  const std::vector<physical::Id>& skipped() const noexcept { return skipped_; }
-  TaskState state(physical::Id task) const { return tasks_.at(task).state; }
+  std::size_t skipped_count() const noexcept {
+    return compact_range_ ? skipped_suffix_ : skipped_.size();
+  }
+  physical::Id skipped_task(std::size_t index) const noexcept {
+    return compact_range_
+               ? block_.tasks[block_.tasks.size() - skipped_suffix_ + index]
+               : skipped_[index];
+  }
   // Integrate coordinator-observed blocking intervals once per backend.
   // A task snapshots these clocks on eligibility and differences them at issue.
   void waiting(physical::Backend backend, AdmissionWait reason) noexcept;
   // Called once after complete block admission and before the first issue.
   void admitted() noexcept;
-  ReadyWait ready_wait(physical::Id task) const noexcept {
-    return tasks_[task].wait;
-  }
   std::chrono::steady_clock::time_point ready_at(physical::Id task) const {
-    return tasks_[task].ready_at;
+    return ordered_cpu_ ? ordered_ready_at_ : tasks_[task].ready_at;
   }
-  const Status& failure(physical::Id task) const {
-    return tasks_.at(task).failure;
+  const Status& retirement_failure() const noexcept {
+    return retirement_failure_;
   }
   physical::Id failure_cut() const noexcept { return failure_cut_; }
   physical::Id retirement_head() const noexcept { return head_; }
@@ -137,7 +164,6 @@ class TaskSchedule final {
   struct Task {
     TaskState state = TaskState::Inactive;
     physical::Id pending = 0;
-    Status failure;
     std::chrono::steady_clock::time_point ready_at;
     ReadyWait wait;
   };
@@ -157,20 +183,31 @@ class TaskSchedule final {
   void activate_boundary();
   bool lower_priority(physical::Id a, physical::Id b) const;
 
+  const CompiledPlanCode* code_;
   const physical::Program& program_;
   const physical::BlockDesc& block_;
   std::uint64_t run_, activation_, first_submission_, next_submission_,
       next_sequence_;
   core_internal::MetadataAllocation allocation_;
   std::vector<Task> tasks_;
+  // A proven independent range has one eligibility epoch. Issued submissions
+  // carry their wait times, and cancellation skips a suffix of block_.tasks.
+  bool compact_range_;
+  std::vector<std::uint64_t> completed_words_;
+  std::size_t skipped_suffix_ = 0;
   std::vector<Call> calls_;
   std::array<std::vector<physical::Id>, 2> ready_;
   std::array<WaitClock, 2> waits_;
+  // For a single independent CPU call, sorted block IDs are the ready queue.
+  bool ordered_cpu_ = false;
+  std::size_t cursor_ = 0;
+  std::chrono::steady_clock::time_point ordered_ready_at_;
+  ReadyWait ordered_wait_;
   std::vector<physical::Id> submissions_, skipped_;
   physical::Id head_ = 0, failure_cut_ = 0;
   physical::Id suppressed_from_ = 0, boundary_failure_ = physical::none;
   std::size_t unsettled_ = 0, inflight_ = 0;
   bool boundary_suppressed_ = false;
-  Status abort_;
+  Status abort_, retirement_failure_, boundary_status_;
 };
 }  // namespace ps::execution_internal

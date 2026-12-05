@@ -145,6 +145,36 @@ with tempfile.TemporaryDirectory(prefix="photospider-cli-") as directory:
     assert values("plain.results") == expected
     run(psx, "plain.psxp", *runtime, "--export-buffer-bytes", 3, "-o", "tiny-buffer.results")
     assert values("tiny-buffer.results") == expected
+    if os.name == "posix":
+        os.environ["PSX_COMPILED_CACHE"] = str(Path("compiled-cache").resolve())
+        marker = Path("payload-calls")
+        os.environ["PS_TEST_RESOURCE_INVOCATIONS"] = str(marker.resolve())
+        aot = ["--executor", "well-I-actually-compiled-it", "--compiled-output", "compiled"]
+        run(psx, "plain.psxp", *common, *aot, "--check")
+        assert not marker.exists()
+        run(str(Path("compiled").resolve()),"--check","--save-selected-plan","compiled",code=2)
+        cold_files = set(Path("compiled-cache").glob("[0-9a-f]" * 64))
+        assert len(cold_files) == 1
+        run(psx,"plain.psxp",*common,"--executor","well-I-actually-compiled-it","--compiled-output",
+            next(iter(cold_files)),"--outputs","second","--check",code=1)
+        report = run(psx, "plain.psxp", *runtime, *aot, "--repetitions", 2,
+                     "--time-report","--diagnostic-format=json","-o","compiled.results")
+        assert b"cache_hit=1" in report.stderr and b"reused submit join" in report.stderr
+        assert values("compiled.results") == expected and marker.stat().st_size > 0
+        moved = copy.deepcopy(resources)
+        moved["resources"][0]["path"] = "relocated.bin"
+        Path("relocated.bin").write_bytes(Path("scale.bin").read_bytes())
+        write("relocated.json",moved)
+        Path("input.bin").write_bytes(struct.pack("<4d", 2, 4, 6, 8))
+        run(str(Path("compiled").resolve()), "--resources", "relocated.json", "--bindings", "bindings.json", "-o","direct.results")
+        assert values("direct.results") == {k: {i: 2*v for i,v in x.items()} for k,x in expected.items()}
+        Path("input.bin").write_bytes(struct.pack("<4d", 1, 2, 3, 4))
+        run(psx,"plain.psxp","--load-ops",plugin,"--resources","-", *aot, "--outputs","second","--check",
+            data=Path("resources.json").read_bytes())
+        assert len(set(Path("compiled-cache").glob("[0-9a-f]" * 64)) - cold_files) == 1
+        del os.environ["PS_TEST_RESOURCE_INVOCATIONS"]
+        del os.environ["PSX_COMPILED_CACHE"]
+
     for tile_file in Path("plain.results").glob("*.bin"):
         assert tile_file.read_bytes() == (Path("tiny-buffer.results") / tile_file.name).read_bytes()
     run(psx, "plain.psxp", *runtime, "--export-buffer-bytes", 0, "-o", "invalid-buffer", code=2)
@@ -160,6 +190,10 @@ with tempfile.TemporaryDirectory(prefix="photospider-cli-") as directory:
     write("requests.json", requests)
     run(psx, "plain.psxp", *runtime, "--requests", "requests.json", "-o", "partial.results")
     assert values("partial.results") == {"second": {2: 27., 3: 36.}}
+    run(psx,"plain.psxp",*runtime,"--check","--requests","requests.json","--save-selected-plan","selected.psxp")
+    run(psx,"selected.psxp",*runtime,"-o","selected.results")
+    assert values("selected.results")==values("partial.results")
+    run(psx,"plain.psxp",*runtime,"--check","--save-selected-plan","input.bin",code=2)
     write("empty-requests.json", {"format": "photospider.requests", "version": 1,
                                   "outputs": [{"name": "second", "members": []}]})
     run(psx, "plain.psxp", *runtime, "--requests", "empty-requests.json", "-o", "empty.results")

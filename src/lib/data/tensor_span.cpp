@@ -12,19 +12,13 @@
 #include <vector>
 
 #include "data/tensor_geometry.hpp"
+#include "data/tensor_span_metadata.hpp"
 #include "photospider/core/checked_math.hpp"
 #include "photospider/core/resource_allocator.hpp"
 #include "photospider/core/resource_observation.hpp"
 #include "photospider/data/tensor_validation.hpp"
 
 namespace ps {
-struct TensorSpan::Metadata {
-  ResourceLease lease;
-  TensorDescriptor descriptor;
-  Region region;
-  StridedLayout layout;
-  bool tile_padding = false;
-};
 TensorSpan::~TensorSpan() noexcept {
   metadata_.reset();
 }
@@ -76,8 +70,19 @@ Result<TensorSpan> TensorSpan::from_storage_impl(
   if (!storage)
     return Result<TensorSpan>(
         {ErrorCode::InvalidArgument, "missing tensor storage"});
-  auto valid = data_internal::validate_tensor_geometry(
-      descriptor, region, layout, storage->bytes().size());
+  auto made = layout_template(descriptor, region, layout,
+                              storage->bytes().size(), tile_padding);
+  if (!made.ok())
+    return made;
+  auto span = made.take_value();
+  span.storage_ = std::move(storage);
+  return Result<TensorSpan>(std::move(span));
+}
+Result<TensorSpan> TensorSpan::layout_template(
+    const TensorDescriptor& descriptor, const Region& region,
+    const StridedLayout& layout, std::uint64_t bytes, bool tile_padding) {
+  auto valid = data_internal::validate_tensor_geometry(descriptor, region,
+                                                       layout, bytes);
   if (!valid.ok())
     return Result<TensorSpan>(valid);
   ResourceLease lease;
@@ -91,29 +96,32 @@ Result<TensorSpan> TensorSpan::from_storage_impl(
       return Result<TensorSpan>(admitted.status());
     lease = admitted.take_value();
   }
-  auto metadata = std::allocate_shared<Metadata>(ResourceAllocator<Metadata>{});
-  metadata->lease = std::move(lease);
-  metadata->tile_padding = tile_padding;
-  metadata->descriptor = descriptor;
+  struct Owner {
+    ResourceLease lease;
+    TensorDescriptor descriptor;
+    Metadata geometry{descriptor};
+  };
+  auto owner = std::allocate_shared<Owner>(ResourceAllocator<Owner>{});
+  auto& metadata = owner->geometry;
+  owner->lease = std::move(lease);
+  metadata.tile_padding = tile_padding;
+  owner->descriptor = descriptor;
   core_internal::ResourceMetadataAccess::commit(
-      metadata->lease,
-      metadata->descriptor.shape.capacity() * sizeof(std::uint64_t));
-  metadata->region = region;
+      owner->lease, owner->descriptor.shape.capacity() * sizeof(std::uint64_t));
+  metadata.region = region;
   core_internal::ResourceMetadataAccess::commit(
-      metadata->lease,
-      metadata->region.dimensions().capacity() * sizeof(RegionDimension));
-  metadata->layout.byte_offset = layout.byte_offset;
-  metadata->layout.byte_strides = layout.byte_strides;
+      owner->lease,
+      metadata.region.dimensions().capacity() * sizeof(RegionDimension));
+  metadata.layout.byte_offset = layout.byte_offset;
+  metadata.layout.byte_strides = layout.byte_strides;
   core_internal::ResourceMetadataAccess::commit(
-      metadata->lease,
-      metadata->layout.byte_strides.capacity() * sizeof(std::int64_t));
-  metadata->layout.origin = layout.origin;
+      owner->lease,
+      metadata.layout.byte_strides.capacity() * sizeof(std::int64_t));
+  metadata.layout.origin = layout.origin;
   core_internal::ResourceMetadataAccess::commit(
-      metadata->lease,
-      metadata->layout.origin.capacity() * sizeof(std::uint64_t));
+      owner->lease, metadata.layout.origin.capacity() * sizeof(std::uint64_t));
   TensorSpan value;
-  value.metadata_ = std::move(metadata);
-  value.storage_ = std::move(storage);
+  value.metadata_ = std::shared_ptr<const Metadata>(owner, &metadata);
   return Result<TensorSpan>(std::move(value));
 }
 

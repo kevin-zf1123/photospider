@@ -10,6 +10,7 @@
 
 #include "plugins/executors/physical/block_memory.hpp"
 #include "plugins/executors/physical/cpu_workers.hpp"
+#include "plugins/executors/physical/fair_admission.hpp"
 #include "plugins/executors/physical/task_schedule.hpp"
 #include "support/physical_program_fixture.hpp"
 #include "support/status_check.hpp"
@@ -107,7 +108,9 @@ int main() {
   auto memory = BlockMemory::allocate(p, 0, 2, budget);
   PS_REQUIRE_OK(memory);
   Fixture fixture(p, memory.take_value());
-  CpuWorkers pool(2, 2);
+  FairAdmission admission;
+  const std::atomic<std::uint32_t> active{1};
+  CpuWorkers pool(2, 2, {}, admission, active);
   ReleaseOnExit release_on_exit{fixture};
   TaskSchedule schedule(p, 0, 1, 1);
   std::vector<Id> retired;
@@ -136,7 +139,8 @@ int main() {
     PS_REQUIRE_OK(schedule.complete(fixture.work[finished].submission.key, {}));
     if (finished == 3) {
       // D consumed B on a real second worker while the oldest call was blocked.
-      PS_CHECK(schedule.state(0) == TaskState::Submitted);
+      PS_CHECK(fixture.old_started && !fixture.release_old &&
+               schedule.inflight() == 1);
       PS_CHECK(fixture.tiles[3][0] == 2);
       PS_CHECK(schedule.retirement_head() == 0);
       fixture.release();
@@ -158,7 +162,8 @@ int main() {
   // Accepted queue entries drain on destruction. Busy rejection owns nothing
   // and produces no callback. The producer keeps all three work descriptors.
   CounterWork counter;
-  auto workers = std::make_unique<CpuWorkers>(1, 1);
+  auto workers = std::make_unique<CpuWorkers>(1, 1, ps::ResourceLease{},
+                                              admission, active);
   CpuWork work{&counter, CounterWork::invoke, CounterWork::complete};
   PS_CHECK(workers->submit(work) == CpuSubmission::Accepted);
   bool started;

@@ -28,6 +28,7 @@
 #include "photospider/data/result.hpp"
 #include "photospider/data/result_device_access.hpp"
 #include "photospider/data/tensor_validation.hpp"
+#include "photospider/data/tile_region_dimensions.hpp"
 
 namespace ps {
 ResultTensorReadWindow& ResultTensorReadWindow::operator=(
@@ -323,6 +324,80 @@ execution_internal::ResultWindowAccess::replace_backing(
     window.source_leases_.push_back(std::move(metadata));
   return Answer(std::move(window));
 }
+std::shared_ptr<const CpuStorage>
+execution_internal::ResultWindowAccess::indexed_host_storage(
+    const ResultRef& sealed, std::uint32_t member, std::uint64_t tile) {
+  // Exact-index preflight has established the publication is sealed. No
+  // subsequent publication can replace or reorder these storage owners.
+  return sealed.impl_->tensors.at(member).affine.at(tile).storage();
+}
+Status execution_internal::ResultWindowAccess::charge_binding_lookup(
+    const ResultRef& result, std::size_t rank) {
+  return result.impl_->budget.consume({rank + 1});
+}
+const TensorSpan* execution_internal::ResultWindowAccess::SealedMember::match(
+    std::uint64_t index, const TileGrid& declared_grid) const noexcept {
+  if (index >= count || index >= declared_grid.tile_count())
+    return nullptr;
+  const auto& span = spans[index];
+  const auto& dims = span.region().dimensions();
+  if (dims.size() != declared_grid.rank())
+    return nullptr;
+  std::array<RegionDimension, 8> expected;
+  data_internal::tile_region_dimensions(declared_grid, index, expected.data());
+  for (std::size_t axis = 0; axis < dims.size(); ++axis)
+    if (dims[axis].offset != expected[axis].offset ||
+        dims[axis].extent != expected[axis].extent)
+      return nullptr;
+  return &span;
+}
+execution_internal::ResultWindowAccess::SealedMember
+execution_internal::ResultWindowAccess::sealed_member(
+    const ResultRef& result, const ResultDescriptor& facts,
+    std::uint32_t member) {
+  if (!facts.sealed() || !result.impl_ || member >= facts.tensor_count() ||
+      (result.captured_ &&
+       facts.revision() > result.captured_->descriptor.revision()))
+    return {};
+  const auto& owner = *result.impl_;
+  std::lock_guard<std::timed_mutex> lock(result.impl_->mutex);
+  if (!owner.complete || owner.object != facts.object_id() ||
+      owner.revision != facts.revision() ||
+      member >= owner.schema.tensors.size())
+    return {};
+  const auto& spans = owner.tensors[member].affine;
+  return {spans.data(), spans.size()};
+}
+Result<TensorSpan> execution_internal::ResultWindowAccess::binding_span(
+    const ResultRef& result, const ResultDescriptor& facts,
+    std::uint32_t member, std::uint64_t index, const Region& region,
+    bool* indexed) {
+  if (indexed)
+    *indexed = false;
+  const auto directory = sealed_member(result, facts, member);
+  if (index < directory.count) {
+    const auto& span = directory.spans[index];
+    const auto& dims = region.dimensions();
+    const auto& actual = span.region().dimensions();
+    auto status = charge_binding_lookup(result, dims.size());
+    if (!status.ok())
+      return Result<TensorSpan>(status);
+    if (dims.size() == actual.size() &&
+        std::equal(dims.begin(), dims.end(), actual.begin(),
+                   [](auto a, auto b) {
+                     return a.offset == b.offset && a.extent == b.extent;
+                   })) {
+      if (indexed)
+        *indexed = true;
+      return Result<TensorSpan>(span);
+    }
+  }
+  auto window = result.acquire_tensor(facts, member, region);
+  if (!window.ok())
+    return Result<TensorSpan>(window.status());
+  return window.value().affine_view();
+}
+
 Result<TensorSpan> execution_internal::ResultWindowAccess::affine(
     const ResultTensorReadWindow& window) {
   if (!window.valid())

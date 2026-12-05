@@ -16,6 +16,7 @@
 #include "common/floating_environment.hpp"
 #include "common/tensor_program.hpp"
 #include "photospider/plugin/operation_registry.hpp"
+#include "photospider/plugin/work_credit_service.hpp"
 
 namespace ps::plugin_internal::generation {
 using Parameters = std::map<std::string, ParameterValue>;
@@ -121,6 +122,9 @@ struct Program {
   // Scratch remains independent of the individual tile/port.
   bool collective = false;
   bool whole_inputs = false;
+  // Opt in only if singleton input groups are addressed by invocation slot
+  // and the entry never observes their stored tile indices.
+  bool reads_singletons_by_slot = false;
   virtual ~Program() = default;
   // Operator-owned scratch is specialized to the retained output tile.
   virtual std::uint64_t task_scratch(unsigned, const Region&) const {
@@ -128,6 +132,13 @@ struct Program {
   }
   virtual std::vector<ReadRegion> support(unsigned output,
                                           const Region& region) const;
+  // A true result certifies zero scratch and an exact ordered list of
+  // single-tile read regions for this one output. The factory independently
+  // checks each read's actual ID, member, dtype and full grid geometry.
+  virtual bool matches_scratchless_support(
+      const KernelView&, const std::vector<KernelView>&) const noexcept {
+    return false;
+  }
   // Bundle members may have independent mathematical dependencies.
   virtual std::vector<ReadRegion> member_support(unsigned output, unsigned,
                                                  const Region& region) const {
@@ -164,11 +175,13 @@ struct Work final {
   const ps_kernel_invocation_v8& invocation;
   std::uint64_t limit;
   mutable std::uint64_t used = 0;
-  ps_kernel_work_v9 service{};
+  const ps_kernel_work_v9 service{};
   // Invocation-local first failure is terminal, including helpers that return
   // a soft numerical failure before another helper polls the same consumer.
   mutable ErrorCode failure_code = ErrorCode::Ok;
   mutable FailureReason failure_reason = FailureReason::None;
+  const WorkCreditService* const credit =
+      WorkCreditService::match(service, invocation.cancellation);
   Status fail(ErrorCode code, FailureReason reason) const {
     failure_code = code;
     failure_reason = reason;
@@ -180,15 +193,27 @@ struct Work final {
   Status consume(std::uint64_t amount, std::uint64_t stages) const {
     if (failure_code != ErrorCode::Ok)
       return {failure_code, {}, failure_reason};
-    if (invocation.cancellation.is_cancelled &&
-        invocation.cancellation.is_cancelled(invocation.cancellation.context)) {
+    if (credit ? credit->cancelled()
+               : invocation.cancellation.is_cancelled &&
+                     invocation.cancellation.is_cancelled(
+                         invocation.cancellation.context)) {
       return fail(ErrorCode::Cancelled, FailureReason::Cancelled);
     }
     if (amount > limit - used) {
       return fail(ErrorCode::ResourceExhausted, FailureReason::WorkLimit);
     }
     if (budgeted()) {
-      const auto status = service.consume(service.context, amount, stages);
+      auto target = service;
+      if (credit) {
+        if (credit->cancelled())
+          return fail(ErrorCode::Cancelled, FailureReason::Cancelled);
+        if (amount && !stages && credit->balance->take(amount)) {
+          used += amount;
+          return Status::success();
+        }
+        target = credit->after_miss;
+      }
+      const auto status = target.consume(target.context, amount, stages);
       // The host service uses the stable status vocabulary. Do not allocate an
       // owning message while propagating a resource failure from a checkpoint.
       if (status.code > PS_KERNEL_INTERNAL_V8 ||

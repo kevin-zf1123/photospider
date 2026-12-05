@@ -197,6 +197,7 @@ struct Lookup final : Program {
   Lookup(bool matrix, const std::vector<OperationMetadata>& input,
          const Parameters& p)
       : channels(matrix) {
+    reads_singletons_by_slot = true;
     const auto& q = tensor(input.at(0), true);
     const auto& table = tensor(input.at(1), true);
     const auto& axis = tensor(input.at(2), true);

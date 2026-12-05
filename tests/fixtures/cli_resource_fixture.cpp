@@ -1,4 +1,6 @@
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -110,6 +112,15 @@ struct KernelState {
   const std::uint8_t* factor;
 };
 void invoke(const ps_kernel_invocation_v8* query, ps_kernel_status_v8* result) {
+  if (const char* marker = std::getenv("PS_TEST_RESOURCE_INVOCATIONS")) {
+    auto* file = std::fopen(marker, "ab");
+    if (!file) {
+      *result = status(PS_KERNEL_OPERATION_FAILED_V8);
+      return;
+    }
+    std::fputc(1, file);
+    std::fclose(file);
+  }
   if (query->cancellation.is_cancelled &&
       query->cancellation.is_cancelled(query->cancellation.context)) {
     *result = status(PS_KERNEL_CANCELLED_V8);

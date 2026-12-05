@@ -111,6 +111,7 @@ struct FeatureProgram final : Program {
     dims = source.sample_shape();
     require(floating(type), "GRD20 source requires Float32/64");
     edit.member = member;
+    reads_singletons_by_slot = true;
     try {
       auto s = color_point::select(inputs[0], p, {}, member >= 2);
       require(s.axis >= 0, "GRD20 requires a component axis");
@@ -253,6 +254,36 @@ struct FeatureProgram final : Program {
     return member < 2 && knots > std::max<std::uint64_t>(64, 2 * points)
                ? 0
                : scratch_bytes;
+  }
+  bool matches_scratchless_support(
+      const KernelView& output,
+      const std::vector<KernelView>& reads) const noexcept override {
+    const auto& q = output.layout;
+    if (member < 2 || scratch_bytes || output.port || output.member ||
+        reads.size() != 2 || q.rank != dims.size() || q.origin[axis] != 0 ||
+        q.shape[axis] != dims[axis])
+      return false;
+    // With every component present the color support is precisely q. The
+    // active edit also reads its scalar field with the component axis at 0.
+    if (std::none_of(selected.begin(), selected.end(),
+                     [&](auto c) { return active(c); }))
+      return false;
+    for (unsigned i = 0; i < reads.size(); ++i)
+      if (reads[i].port != i || reads[i].member != 0 ||
+          reads[i].domain != physical::Domain::Host ||
+          reads[i].layout.rank != q.rank)
+        return false;
+    const auto& source = reads[0].layout;
+    const auto& field = reads[1].layout;
+    for (unsigned a = 0; a < q.rank; ++a) {
+      if (!q.shape[a] || q.origin[a] > dims[a] ||
+          q.shape[a] > dims[a] - q.origin[a] ||
+          source.origin[a] != q.origin[a] || source.shape[a] != q.shape[a] ||
+          field.origin[a] != (a == axis ? 0 : q.origin[a]) ||
+          field.shape[a] != (a == axis ? 1 : q.shape[a]))
+        return false;
+    }
+    return true;
   }
   std::vector<ReadRegion> support(unsigned, const Region& q) const override {
     if (empty(q))

@@ -17,6 +17,7 @@ namespace data_internal {
 class ResourceStorageAccess;
 }
 namespace core_internal {
+class WorkCredits;
 struct ResourcePayloadAccess;
 struct ResourceMetadataAccess;
 class ResourcePayloadScope;
@@ -203,8 +204,12 @@ class PHOTOSPIDER_API ResourceBudget final {
   friend class ResourceLease;
   friend class ExecutionContext;
   friend class core_internal::ResourcePayloadScope;
+  friend class core_internal::WorkCredits;
   friend class core_internal::ResourceMetadataScope;
   friend class data_internal::ResourceStorageAccess;
+  Result<ResourceLease> reserve_impl(ResourceCapacity capacity,
+                                     ResourceAdmissionFailure* failure,
+                                     bool optional) const;
   void set_reclaimer(
       std::function<void(const ResourceCapacity&)> reclaim) const;
   struct Impl;

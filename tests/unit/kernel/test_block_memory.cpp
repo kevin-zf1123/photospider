@@ -45,6 +45,41 @@ int main() {
              7 * sizeof(ps::CpuStorage));
     PS_CHECK(full_metadata.allocated_metadata_bytes <=
              full_metadata.live[ps::ResourceKind::Metadata]);
+    // The Host-only plan has no device ownership slots to admit. A root just
+    // below the general directory budget can still fund every output.
+    auto host_limits = limits;
+    host_limits.capacity[ps::ResourceKind::Metadata] =
+        full_metadata.live[ps::ResourceKind::Metadata] - 1;
+    ps::ResourceBudget host_root(host_limits);
+    std::uint64_t host_allocations = 0;
+    {
+      auto host = BlockMemory::allocate(
+          program, 0, 2, host_root, 0, nullptr, nullptr, &host_allocations, {},
+          {}, ps::execution_internal::HostOutputInitialization::FullCopy, 5);
+      PS_REQUIRE_OK(host);
+      PS_CHECK(host_allocations == 5);
+      auto memory = host.take_value();
+      PS_CHECK(memory.scratch(1).size() == 8 && !memory.device_scratch(1));
+      PS_CHECK(memory.tile(0).data() && !memory.device_tile(0) &&
+               !memory.unpublished_device(0) && !memory.publish_device(0));
+      memory.discard(1);
+      PS_CHECK(!memory.unpublished(1) && memory.publish(2));
+    }
+    PS_CHECK(host_root.statistics().allocated_metadata_bytes == 0);
+    for (auto live : host_root.statistics().live.values)
+      PS_CHECK(live == 0);
+    {
+      ps::ResourceVector<std::uint8_t> hits(program.tasks.size(), 0);
+      hits[0] = 1;
+      ps::ResourceBudget cache_root;
+      auto cached = BlockMemory::allocate(
+          program, 0, 2, cache_root, 0, nullptr, nullptr, &host_allocations, {},
+          hits, ps::execution_internal::HostOutputInitialization::FullCopy, 5);
+      PS_REQUIRE_OK(cached);
+      auto memory = cached.take_value();
+      PS_CHECK(host_allocations == 4 && !memory.tile(0).data() &&
+               memory.tile(1).data());
+    }
     PS_CHECK(reinterpret_cast<std::uintptr_t>(block.tile(0).data()) %
                  program.tiles[0].alignment ==
              0);

@@ -195,7 +195,57 @@ int samples(const ps::ExecutionResult& result) {
 }
 }  // namespace
 
-int exercise(const std::shared_ptr<Probe>& probe) {
+int serial_gpu_budget(const ps::ExecutorRegistry& providers) {
+  auto probe = std::make_shared<Probe>();
+  auto registry = std::make_shared<ps::OperationRegistry>();
+  PS_REQUIRE_OK(registry->register_operation(operation("async", false, probe)));
+  PS_REQUIRE_OK(registry->register_operation(operation("inline", true, probe)));
+  PS_REQUIRE_OK(registry->freeze());
+  ps::WorkflowDocument document;
+  document.nodes = {{1, "async", {}, {}},
+                    {2, "inline", {ps::WorkflowNodeOutput{1, "out0"}}, {}}};
+  document.outputs = {{"value", 2, "out0"}};
+  ps::GraphContext graph(document);
+  ps::PlanningOptions planning;
+  planning.execution_mode = ps::ExecutionMode::NativeGpu;
+  auto compiled = ps::Compiler(registry).compile(graph, planning);
+  PS_REQUIRE_OK(compiled);
+  const auto& plan = *compiled.value().plan;
+  const auto capacity = plan.program().blocks[0].reservation.outputs[0] + 16;
+  ps::ExecutionContextConfig config;
+  config.cpu_workers = config.maximum_gpu_submissions = 4;
+  for (bool sufficient : {true, false}) {
+    config.maximum_live_bytes = sufficient ? capacity : capacity - 1;
+    // A wrongly issued task in the rejection case must terminate the test.
+    probe->rejection =
+        sufficient ? ps::ErrorCode::Ok : ps::ErrorCode::BackendUnavailable;
+    ps::ExecutionContext context(registry, config, providers, "physical");
+    auto prepared = context.prepare(plan);
+    PS_REQUIRE_OK(prepared);
+    auto run = context.submit(prepared.value());
+    PS_REQUIRE_OK(run);
+    if (sufficient)
+      finish(probe.get(), probe->next());
+    auto result = run.value().join();
+    const auto observed = run.value().observation().snapshot();
+    if (sufficient) {
+      PS_REQUIRE_OK(result);
+      PS_CHECK(samples(result.value()) == 0 &&
+               observed.memory.peak_reserved_bytes_by_domain[0] == capacity &&
+               observed.backends[1].peak_inflight == 1);
+    } else {
+      PS_CHECK(!result.ok() &&
+               result.status().code == ps::ErrorCode::ResourceExhausted &&
+               !observed.submitted_tasks &&
+               observed.last_block_admission_failure &&
+               observed.last_block_admission_failure->capacity
+                       .requested[ps::ResourceKind::Payload] == capacity);
+    }
+  }
+  return 0;
+}
+int exercise(const std::shared_ptr<Probe>& probe,
+             const ps::ExecutorRegistry& providers, const char* name) {
   auto registry = std::make_shared<ps::OperationRegistry>();
   PS_REQUIRE_OK(registry->register_operation(operation("async", false, probe)));
   PS_REQUIRE_OK(registry->register_operation(operation("inline", true, probe)));
@@ -213,7 +263,8 @@ int exercise(const std::shared_ptr<Probe>& probe) {
   ps::ExecutionContextConfig config;
   config.cpu_workers = 1;
   config.maximum_gpu_submissions = 1;
-  auto context = std::make_unique<ps::ExecutionContext>(registry, config);
+  auto context =
+      std::make_unique<ps::ExecutionContext>(registry, config, providers, name);
   auto prepared = context->prepare(compiled.value().plan.value());
   PS_REQUIRE_OK(prepared);
   // One context credit bounds two concurrent Runs; inline completion is legal.
@@ -752,13 +803,22 @@ int ordered_abort_causes() {
   return 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
+  ps::ExecutorRegistry providers;
+  const auto* name = "physical";
+  if (argc == 2) {
+    PS_REQUIRE_OK(providers.load_plugin(argv[1]));
+  } else {
+    PS_REQUIRE_OK(providers.add_physical());
+  }
+  providers.freeze();
+  PS_CHECK(serial_gpu_budget(providers) == 0);
   PS_CHECK(ordered_abort_causes() == 0);
   PS_CHECK(fair_failure_delivery() == 0);
   PS_CHECK(stopped_gpu_with_cpu_progress(false) == 0);
   PS_CHECK(stopped_gpu_with_cpu_progress(true) == 0);
   auto probe = std::make_shared<Probe>();
-  PS_CHECK(exercise(probe) == 0);
+  PS_CHECK(exercise(probe, providers, name) == 0);
   std::unique_lock<std::mutex> lock(probe->mutex);
   PS_CHECK(probe->changed.wait_for(lock, std::chrono::seconds(5),
                                    [&] { return probe->releases == 7; }));

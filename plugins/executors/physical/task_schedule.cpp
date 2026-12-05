@@ -10,6 +10,9 @@
 namespace ps::execution_internal {
 namespace {
 constexpr std::size_t failure_bytes = 256;
+std::size_t completion_words(std::size_t count) noexcept {
+  return count / 64 + (count % 64 != 0);
+}
 void copy_failure(Status* target, const Status& source) {
   target->code = source.code;
   target->reason = source.reason;
@@ -31,8 +34,10 @@ unsigned priority(const Status& status) {
 TaskSchedule::TaskSchedule(const physical::Program& program, physical::Id block,
                            std::uint64_t run, std::uint64_t activation,
                            std::uint64_t first_submission,
-                           std::uint64_t first_sequence, ResourceLease metadata)
-    : program_(program),
+                           std::uint64_t first_sequence, ResourceLease metadata,
+                           bool compact_range, const CompiledPlanCode* code)
+    : code_(code),
+      program_(program),
       block_(program.blocks.at(block)),
       run_(run),
       activation_(activation),
@@ -40,19 +45,18 @@ TaskSchedule::TaskSchedule(const physical::Program& program, physical::Id block,
       next_submission_(first_submission),
       next_sequence_(first_sequence),
       allocation_(std::move(metadata)),
+      compact_range_(compact_range),
       failure_cut_(static_cast<physical::Id>(block_.calls.size())),
       suppressed_from_(static_cast<physical::Id>(block_.calls.size())),
       unsettled_(block_.tasks.size()) {
-  tasks_.resize(program.tasks.size());
-  allocation_.commit(tasks_.capacity() * sizeof(Task));
   calls_.resize(program.calls.size());
   allocation_.commit(calls_.capacity() * sizeof(Call));
   static_assert(sizeof(std::string) < failure_bytes);
-  abort_.message.reserve(failure_bytes);
-  allocation_.commit(abort_.message.capacity() + 1);
-  for (auto& task : tasks_) {
-    task.failure.message.reserve(failure_bytes);
-    allocation_.commit(task.failure.message.capacity() + 1);
+  // Retirement publishes the earliest failed call and its lowest failed
+  // task ID. Later failures keep their task state and diagnostic trace.
+  for (auto* status : {&abort_, &retirement_failure_, &boundary_status_}) {
+    status->message.reserve(failure_bytes);
+    allocation_.commit(status->message.capacity() + 1);
   }
   // Validate counters before any task can issue, including empty blocks.
   if (!run || !activation || activation == UINT64_MAX ||
@@ -61,25 +65,54 @@ TaskSchedule::TaskSchedule(const physical::Program& program, physical::Id block,
     abort_.code = ErrorCode::ResourceExhausted;
     abort_.message.assign("Run identity or sequence exhausted");
   }
-  for (auto& queue : ready_) {
-    queue.reserve(block_.tasks.size());
-    allocation_.commit(queue.capacity() * sizeof(physical::Id));
-  }
-  submissions_.reserve(block_.tasks.size());
-  allocation_.commit(submissions_.capacity() * sizeof(physical::Id));
-  skipped_.reserve(block_.tasks.size());
-  allocation_.commit(skipped_.capacity() * sizeof(physical::Id));
   for (auto ci : block_.calls)
     calls_[ci].unsettled =
         static_cast<physical::Id>(program.calls[ci].tasks.size());
+  if (compact_range_) {
+    ordered_cpu_ = true;
+    completed_words_.resize(completion_words(block_.tasks.size()));
+    allocation_.commit(completed_words_.capacity() * sizeof(std::uint64_t));
+    if (aborted()) {
+      skip_from(0);
+    } else {
+      ordered_ready_at_ = std::chrono::steady_clock::now();
+      ordered_wait_ = waits_[0].sample(ordered_ready_at_);
+    }
+    return;
+  }
+  tasks_.resize(program.tasks.size());
+  allocation_.commit(tasks_.capacity() * sizeof(Task));
+  skipped_.reserve(block_.tasks.size());
+  allocation_.commit(skipped_.capacity() * sizeof(physical::Id));
+  ordered_cpu_ = block_.calls.size() == 1;
+  physical::Id previous = physical::none;
   for (auto ti : block_.tasks) {
+    const auto& task = program.tasks[ti];
+    ordered_cpu_ =
+        ordered_cpu_ && task.call == block_.calls.front() &&
+        task.predecessors.empty() && task.kind != physical::TaskKind::Effect &&
+        program.placements[task.placement].backend == physical::Backend::Cpu &&
+        (previous == physical::none || ti > previous);
+    previous = ti;
     tasks_[ti].state = TaskState::Waiting;
-    tasks_[ti].pending =
-        static_cast<physical::Id>(program.tasks[ti].predecessors.size());
+    tasks_[ti].pending = static_cast<physical::Id>(task.predecessors.size());
   }
   if (aborted()) {
     skip_from(0);
     return;
+  }
+  if (ordered_cpu_) {
+    ordered_ready_at_ = std::chrono::steady_clock::now();
+    ordered_wait_ = waits_[0].sample(ordered_ready_at_);
+    for (auto ti : block_.tasks)
+      tasks_[ti].state = TaskState::Ready;
+    return;
+  }
+  submissions_.reserve(block_.tasks.size());
+  allocation_.commit(submissions_.capacity() * sizeof(physical::Id));
+  for (auto& queue : ready_) {
+    queue.reserve(block_.tasks.size());
+    allocation_.commit(queue.capacity() * sizeof(physical::Id));
   }
   for (auto ti : block_.tasks)
     if (!tasks_[ti].pending)
@@ -87,9 +120,15 @@ TaskSchedule::TaskSchedule(const physical::Program& program, physical::Id block,
 }
 
 std::uint64_t TaskSchedule::metadata_bytes(const physical::Program& program,
-                                           physical::Id block) {
-  return sizeof(TaskSchedule) + std::uint64_t{512} +
-         program.tasks.size() * (sizeof(Task) + std::uint64_t{512}) +
+                                           physical::Id block,
+                                           bool compact_range) {
+  if (compact_range)
+    return sizeof(TaskSchedule) + 3 * std::uint64_t{512} +
+           completion_words(program.blocks.at(block).tasks.size()) *
+               sizeof(std::uint64_t) +
+           program.calls.size() * sizeof(Call);
+  return sizeof(TaskSchedule) + 3 * std::uint64_t{512} +
+         program.tasks.size() * sizeof(Task) +
          program.calls.size() * sizeof(Call) +
          program.blocks.at(block).tasks.size() * 4 * sizeof(physical::Id);
 }
@@ -124,6 +163,11 @@ void TaskSchedule::waiting(physical::Backend backend,
 
 void TaskSchedule::admitted() noexcept {
   const auto now = std::chrono::steady_clock::now();
+  if (ordered_cpu_) {
+    ordered_ready_at_ = now;
+    ordered_wait_ = waits_[0].sample(now);
+    return;
+  }
   for (unsigned backend = 0; backend < 2; ++backend) {
     const auto baseline = waits_[backend].sample(now);
     for (auto ti : ready_[backend]) {
@@ -170,8 +214,8 @@ void TaskSchedule::activate_effect() {
 }
 
 void TaskSchedule::activate_boundary() {
-  if (head_ != block_.calls.size() || failure_cut_ != block_.calls.size() ||
-      aborted())
+  if (compact_range_ || head_ != block_.calls.size() ||
+      failure_cut_ != block_.calls.size() || aborted())
     return;
   for (auto ti : block_.tasks) {
     if (program_.tasks[ti].call != physical::none ||
@@ -189,6 +233,14 @@ bool TaskSchedule::has_ready(physical::Backend backend) {
     abort({ErrorCode::Internal, "invalid execution backend"});
     return false;
   }
+  if (ordered_cpu_) {
+    if (backend != physical::Backend::Cpu)
+      return false;
+    while (!compact_range_ && cursor_ < block_.tasks.size() &&
+           tasks_[block_.tasks[cursor_]].state != TaskState::Ready)
+      ++cursor_;
+    return cursor_ < block_.tasks.size();
+  }
   auto& queue = ready_[static_cast<unsigned>(backend)];
   while (!queue.empty()) {
     if (tasks_[queue.front()].state == TaskState::Ready)
@@ -201,24 +253,63 @@ bool TaskSchedule::has_ready(physical::Backend backend) {
 }
 
 std::optional<Submission> TaskSchedule::issue_next(physical::Backend backend) {
-  if (!has_ready(backend))
+  const auto ti = next_ready(backend);
+  if (ti == physical::none)
     return std::nullopt;
-  auto& queue = ready_[static_cast<unsigned>(backend)];
-  std::pop_heap(queue.begin(), queue.end(),
-                [this](auto a, auto b) { return lower_priority(a, b); });
-  const auto ti = queue.back();
-  queue.pop_back();
+  if (ordered_cpu_) {
+    ++cursor_;
+  } else {
+    auto& queue = ready_[static_cast<unsigned>(backend)];
+    std::pop_heap(queue.begin(), queue.end(),
+                  [this](auto a, auto b) { return lower_priority(a, b); });
+    queue.pop_back();
+    submissions_.push_back(ti);
+  }
   const auto elapsed = waits_[static_cast<unsigned>(backend)].sample(
       std::chrono::steady_clock::now());
-  auto& wait = tasks_[ti].wait;
-  wait = {elapsed.lane_ns - wait.lane_ns, elapsed.context_ns - wait.context_ns};
-  tasks_[ti].state = TaskState::Submitted;
-  submissions_.push_back(ti);
+  const auto baseline = ordered_cpu_ ? ordered_wait_ : tasks_[ti].wait;
+  ReadyWait wait{elapsed.lane_ns - baseline.lane_ns,
+                 elapsed.context_ns - baseline.context_ns};
+  if (!compact_range_)
+    tasks_[ti].state = TaskState::Submitted;
   ++inflight_;
-  return Submission{{run_, activation_, next_submission_++}, ti};
+  return Submission{{run_, activation_, next_submission_++}, ti, wait};
+}
+
+CpuPacket TaskSchedule::issue_cpu_packet(std::size_t limit,
+                                         const std::atomic<bool>& rejected) {
+  if (!ordered_cpu_ || !has_ready(physical::Backend::Cpu))
+    return {};
+  CpuPacket packet{block_.tasks.data() + cursor_,
+                   {run_, activation_, next_submission_},
+                   0,
+                   {}};
+  limit = std::min(limit, block_.tasks.size() - cursor_);
+  const auto elapsed = waits_[0].sample(std::chrono::steady_clock::now());
+  packet.wait = {elapsed.lane_ns - ordered_wait_.lane_ns,
+                 elapsed.context_ns - ordered_wait_.context_ns};
+  while (packet.count < limit && !rejected.load(std::memory_order_acquire)) {
+    if (!compact_range_)
+      tasks_[packet.tasks[packet.count]].state = TaskState::Submitted;
+    ++packet.count;
+  }
+  cursor_ += packet.count;
+  inflight_ += packet.count;
+  next_submission_ += packet.count;
+  return packet;
 }
 
 void TaskSchedule::skip_from(physical::Id ordinal) {
+  if (compact_range_) {
+    if (ordinal == 0 && cursor_ < block_.tasks.size()) {
+      skipped_suffix_ = block_.tasks.size() - cursor_;
+      cursor_ = block_.tasks.size();
+      calls_[block_.calls.front()].unsettled -=
+          static_cast<physical::Id>(skipped_suffix_);
+      unsettled_ -= skipped_suffix_;
+    }
+    return;
+  }
   for (auto i = ordinal; i < suppressed_from_; ++i) {
     auto ci = block_.calls[i];
     for (auto ti : program_.calls[ci].tasks) {
@@ -268,38 +359,54 @@ Status TaskSchedule::complete(CompletionKey key, const Status& status) {
     abort(failure);
     return failure;
   }
-  auto ti = submissions_[static_cast<std::size_t>(key.submission -
-                                                  first_submission_)];
-  auto& task = tasks_[ti];
-  if (task.state != TaskState::Submitted) {
+  const auto offset =
+      static_cast<std::size_t>(key.submission - first_submission_);
+  // An ordered call can only skip its entire unissued suffix.
+  auto ti = ordered_cpu_ ? block_.tasks[offset] : submissions_[offset];
+  // Range keys identify the issued prefix. A bit records terminal delivery
+  // even when packets finish out of order or an abort suppresses the suffix.
+  const auto bit = std::uint64_t{1} << (offset % 64);
+  if (compact_range_ ? (completed_words_[offset / 64] & bit) != 0
+                     : tasks_[ti].state != TaskState::Submitted) {
     Status failure{ErrorCode::Internal, {}, FailureReason::MalformedEnvelope};
     abort(failure);
     return failure;
   }
+  if (compact_range_)
+    completed_words_[offset / 64] |= bit;
+  else
+    tasks_[ti].state = status.ok() ? TaskState::Succeeded : TaskState::Failed;
   auto ci = program_.tasks[ti].call;
   --inflight_;
   --unsettled_;
   if (ci != physical::none)
     --calls_[ci].unsettled;
   if (status.ok()) {
-    task.state = TaskState::Succeeded;
-    for (auto successor : program_.tasks[ti].successors) {
-      auto& next = tasks_[successor];
-      if (next.state != TaskState::Waiting)
-        continue;
-      if (--next.pending == 0)
-        make_ready(successor);
-    }
+    const auto release_successor = [](void* context, physical::Id successor) {
+      auto& schedule = *static_cast<TaskSchedule*>(context);
+      auto& next = schedule.tasks_[successor];
+      if (next.state == TaskState::Waiting && --next.pending == 0)
+        schedule.make_ready(successor);
+    };
+    if (code_)
+      code_->successors(ti, this, release_successor);
+    else
+      for (auto successor : program_.tasks[ti].successors)
+        release_successor(this, successor);
   } else {
-    task.state = TaskState::Failed;
-    copy_failure(&task.failure, status);
     if (ci == physical::none) {
-      boundary_failure_ = std::min(boundary_failure_, ti);
+      if (ti < boundary_failure_) {
+        boundary_failure_ = ti;
+        copy_failure(&boundary_status_, status);
+      }
       skip_from(static_cast<physical::Id>(block_.calls.size()));
     } else {
       auto& call = calls_[ci];
-      call.first_failed = std::min(call.first_failed, ti);
       auto ordinal = program_.calls[ci].ordinal;
+      if (ordinal < failure_cut_ ||
+          (ordinal == failure_cut_ && ti < call.first_failed))
+        copy_failure(&retirement_failure_, status);
+      call.first_failed = std::min(call.first_failed, ti);
       if (ordinal < failure_cut_) {
         failure_cut_ = ordinal;
         skip_from(ordinal);
@@ -339,13 +446,12 @@ Status TaskSchedule::settled_status() const {
   if (failure_cut_ < block_.calls.size()) {
     if (head_ != failure_cut_ + 1)
       return {ErrorCode::Internal, "failure has not retired"};
-    auto failed = calls_[block_.calls[failure_cut_]].first_failed;
-    return tasks_[failed].failure;
+    return retirement_failure_;
   }
   if (head_ != block_.calls.size())
     return {ErrorCode::Internal, "block has unretired calls"};
   if (boundary_failure_ != physical::none)
-    return tasks_[boundary_failure_].failure;
+    return boundary_status_;
   return Status::success();
 }
 void TaskSchedule::copy_settled_status(Status* target) const {
@@ -355,14 +461,12 @@ void TaskSchedule::copy_settled_status(Status* target) const {
   }
   if (drained() && failure_cut_ < block_.calls.size() &&
       head_ == failure_cut_ + 1) {
-    copy_failure(
-        target,
-        tasks_[calls_[block_.calls[failure_cut_]].first_failed].failure);
+    copy_failure(target, retirement_failure_);
     return;
   }
   if (drained() && head_ == block_.calls.size() &&
       boundary_failure_ != physical::none) {
-    copy_failure(target, tasks_[boundary_failure_].failure);
+    copy_failure(target, boundary_status_);
     return;
   }
   target->code = ErrorCode::Ok;

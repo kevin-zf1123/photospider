@@ -61,6 +61,9 @@ class Radical final {
   IntervalMath im;
   std::pmr::deque<Node> nodes;
   std::pmr::deque<Rational> constants;
+  // Rewind drops logical IDs. Keep allocated slots for the next pixel: a
+  // large Rational deque block can bypass the pool into monotonic scratch.
+  std::size_t constant_count = 0;
   std::pmr::deque<Cache> cache;
   std::pmr::unordered_multimap<std::uint64_t, Id> interned;
   std::pmr::vector<Id> pending, active;
@@ -196,13 +199,17 @@ class Radical final {
       }
     }
     Node node;
-    node.a = static_cast<Id>(constants.size());
+    node.a = static_cast<Id>(constant_count);
     node.denominator_bits = ceil_log(value.d);
     node.conjugate_bits = std::max(
         0, Exact::Workspace::top(value.n) - Exact::Workspace::top(value.d) + 1);
     node.known_sign = Exact::zero(value) ? 0 : value.negative ? -1 : 1;
     node.hash = hash;
-    constants.push_back(value);
+    if (constant_count == constants.size())
+      constants.push_back(value);
+    else
+      constants[constant_count] = value;
+    ++constant_count;
     return append(node);
   }
   Id integer(std::int64_t value) { return constant(m.exact.integer(value)); }
@@ -571,7 +578,7 @@ class Radical final {
                  "radical rounding certification unresolved",
                  DomainErrorCode{UINT64_C(0x47454e0001)}};
   }
-  Mark mark() const { return {nodes.size(), constants.size()}; }
+  Mark mark() const { return {nodes.size(), constant_count}; }
   void rewind(Mark saved) {
     while (nodes.size() > saved.nodes) {
       const auto id = static_cast<Id>(nodes.size() - 1);
@@ -586,9 +593,7 @@ class Radical final {
       cache.pop_back();
       seen.pop_back();
     }
-    while (constants.size() > saved.constants) {
-      constants.pop_back();
-    }
+    constant_count = saved.constants;
     pending.clear();
   }
 };

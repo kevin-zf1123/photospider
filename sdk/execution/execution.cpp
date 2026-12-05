@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -6,10 +7,33 @@
 
 #include "host/provider_library.hpp"
 #include "photospider/core/callback_environment.hpp"
+#include "photospider/data/tile_region_dimensions.hpp"
+#include "sdk/execution/checked_host_bindings.hpp"
 #include "sdk/execution/provider.hpp"
 
 namespace ps::executor_sdk {
 namespace {
+// A custom planner can expose a subregion of the declared input tile. The
+// public binding must cover the declaration as well as the physical view.
+bool has_distinct_binding_regions(const ExecutionPlan& plan) {
+  const auto& p = plan.program();
+  for (std::size_t i = 0; i < p.inputs.size(); ++i) {
+    for (auto id : p.values[p.inputs[i]].tiles) {
+      const auto& tile = p.tiles[id];
+      const auto& layout = p.layouts[tile.layout];
+      const auto& grid = plan.input_tile_grids()[i][tile.member];
+      if (grid.rank() != layout.rank || tile.tile_index >= grid.tile_count())
+        return true;
+      std::array<RegionDimension, 8> dims{};
+      data_internal::tile_region_dimensions(grid, tile.tile_index, dims.data());
+      for (unsigned axis = 0; axis < layout.rank; ++axis)
+        if (dims[axis].offset != layout.origin[axis] ||
+            dims[axis].extent != layout.shape[axis])
+          return true;
+    }
+  }
+  return false;
+}
 struct ObserverScope;
 // A nested submission may deliver another Run on this thread.
 thread_local const ObserverScope* current_observer = nullptr;
@@ -76,6 +100,8 @@ struct Prepared : Owner {
   ~Prepared() { release(); }
   std::shared_ptr<Context> context;
   ExecutionPlan plan;
+  bool indexed_inputs = false;
+  bool preflight_inputs = false;
 };
 struct Observation : Owner {
   std::shared_ptr<Environment> environment;
@@ -215,10 +241,12 @@ ExecutionContext::ExecutionContext(std::shared_ptr<OperationRegistry> ops,
       std::min(limits.capacity[ResourceKind::Payload], cfg.maximum_live_bytes);
   state_ = std::make_shared<executor_sdk::Context>();
   state_->provider = it->second;
-  state_->environment =
-      std::make_shared<executor_sdk::Environment>(executor_sdk::Environment{
-          std::move(ops), cfg, ResourceBudget(limits, it->second->library),
-          it->second->library});
+  state_->environment = std::make_shared<executor_sdk::Environment>(
+      executor_sdk::Environment{std::move(ops),
+                                cfg,
+                                ResourceBudget(limits, it->second->library),
+                                it->second->library,
+                                {}});
   state_->host = {sizeof(ps_executor_host_v1),
                   1,
                   state_->environment.get(),
@@ -292,6 +320,24 @@ Result<PreparedPlan> ExecutionContext::prepare(const ExecutionPlan& plan) const
   owner->provider = state_->provider;
   owner->context = state_;
   owner->plan = plan;
+  const bool distinct_regions =
+      executor_sdk::has_distinct_binding_regions(plan);
+  owner->preflight_inputs = state_->provider->library || distinct_regions;
+  // A declaration-grid receipt cannot certify a different physical view.
+  if (!distinct_regions && !state_->environment->host_input_cache.expired() &&
+      !program.inputs.empty() &&
+      program.inputs.size() <=
+          executor_sdk::CheckedHostBindings::maximum_inputs) {
+    owner->indexed_inputs =
+        std::all_of(program.inputs.begin(), program.inputs.end(), [&](auto id) {
+          const auto& value = program.values[id];
+          return value.input_layout == physical::InputLayout::DirectTiles &&
+                 std::all_of(
+                     value.tiles.begin(), value.tiles.end(), [&](auto t) {
+                       return program.tiles[t].domain == physical::Domain::Host;
+                     });
+        });
+  }
   auto q = plan_view(owner->plan);
   auto status = owner_status(call([&] {
                                return api.prepare(state_->object.object, &q,
@@ -318,10 +364,30 @@ Result<RunHandle> ExecutionContext::submit(const PreparedPlan& plan,
   using Answer = Result<RunHandle>;
   if (!plan.state_ || plan.state_->context != state_ || !plan.plan().current())
     return Answer({ErrorCode::Stale, "foreign or stale preparation"});
-  if (state_->provider->library) {
-    auto status = executor_sdk::validate_bindings(plan.plan(), bindings);
-    if (!status.ok())
-      return Answer(status);
+  auto submission = std::make_shared<executor_sdk::Submission>(
+      plan.plan(), std::move(bindings), cancel, std::move(options));
+  auto cache = plan.state_->indexed_inputs
+                   ? state_->environment->host_input_cache.lock()
+                   : nullptr;
+  auto& receipt = submission->checked_inputs;
+  const bool cached = cache && cache->lookup(plan.plan().storage_, plan.plan(),
+                                             submission->bindings, &receipt);
+  if (plan.state_->preflight_inputs) {
+    if (cached) {
+      auto charged = receipt.charge_lookups(submission->bindings);
+      if (!charged.ok())
+        return Answer(charged);
+    } else {
+      auto valid = executor_sdk::validate_bindings(
+          plan.plan(), submission->bindings, state_->environment->budget,
+          cache ? &receipt : nullptr);
+      if (!valid.ok())
+        return Answer(valid);
+    }
+  } else if (cache && !cached) {
+    // The built-in provider can certify exact Host tiles while binding them.
+    // A separate preflight would charge the same source lookup twice.
+    submission->collect_host_bindings = true;
   }
   auto r = std::make_shared<executor_sdk::Run>();
   r->provider = state_->provider;
@@ -329,8 +395,6 @@ Result<RunHandle> ExecutionContext::submit(const PreparedPlan& plan,
   r->observation = std::make_shared<executor_sdk::Observation>();
   r->observation->provider = r->provider;
   r->observation->environment = state_->environment;
-  auto submission = std::make_shared<executor_sdk::Submission>(
-      plan.plan(), std::move(bindings), cancel, std::move(options));
   const auto& o = submission->options;
   if (o.on_call_retired && state_->provider->library) {
     submission->delivery = std::make_shared<executor_sdk::ObserverDelivery>();
@@ -462,6 +526,9 @@ Result<RunHandle> ExecutionContext::submit(const PreparedPlan& plan,
     (void)pending.join();
     return Answer(status);
   }
+  if (cache && !cached && receipt.program)
+    cache->remember(plan.plan().storage_, plan.plan(), submission->bindings,
+                    submission->checked_inputs);
   RunHandle result;
   result.state_ = std::move(r);
   return Answer(std::move(result));

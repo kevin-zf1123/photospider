@@ -204,6 +204,7 @@ struct Compiled final : Program {
   Configuration config;
   Compiled(const std::vector<OperationMetadata>& input, const Parameters& p)
       : config(input, p) {
+    reads_singletons_by_slot = true;
     outputs = config.outputs;
   }
   std::uint64_t task_scratch(unsigned port, const Region& r) const override {

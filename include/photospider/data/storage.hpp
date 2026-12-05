@@ -15,7 +15,9 @@
 namespace ps {
 namespace data_internal {
 struct AllocationScope;
-}
+class PrivateHostOutput;
+class PrivateHostScratch;
+}  // namespace data_internal
 /** @brief System page size in bytes, used as the minimum alignment of Host tile
  * allocation bases. Thread-safe and independent of the Plan's saved alignment.
  */
@@ -84,6 +86,7 @@ class PHOTOSPIDER_API CpuStorage final
   friend class BufferAllocator;
   friend class MutableBuffer;
   friend class TensorSpan;
+  friend class ResourceBudget;
   friend class ResultRef;
   std::shared_ptr<const void> domain_;
   std::shared_ptr<const data_internal::AllocationScope> allocation_scope_;
@@ -228,12 +231,19 @@ class PHOTOSPIDER_API BufferAllocator final {
 
  private:
   friend class ResourceBudget;
+  friend class data_internal::PrivateHostOutput;
+  friend class data_internal::PrivateHostScratch;
   Result<MutableBuffer> allocate_aligned_impl(std::uint64_t size,
                                               std::uint64_t alignment,
                                               bool dense_host) const;
-  Result<MutableBuffer> allocate_impl(std::uint64_t size,
-                                      std::uint64_t alignment,
-                                      bool dense_host = false) const;
+  enum class HostAllocationMode {
+    Zeroed,
+    OverwrittenOutput,
+    PrivateScratchHeap
+  };
+  Result<MutableBuffer> allocate_impl(
+      std::uint64_t size, std::uint64_t alignment, bool dense_host = false,
+      HostAllocationMode mode = HostAllocationMode::Zeroed) const;
   BufferAllocator limited_impl(std::uint64_t maximum_bytes,
                                FailureObserver failure, bool requested) const;
   // Successful allocation increments: payload bytes, then host-owner metadata

@@ -44,9 +44,13 @@ Result<std::shared_ptr<const CpuStorage>> ResourceBudget::reference(
   using Answer = Result<std::shared_ptr<const CpuStorage>>;
   if (!storage)
     return Answer({ErrorCode::InvalidArgument, "missing referenced storage"});
+  // Allocator descendants retain the root's domain token. A same-root
+  // reference already owns its payload reservation.
+  if (impl_ && storage->domain_.get() == impl_.get())
+    return Answer(std::move(storage));
   const auto* identity = storage.get();
   auto retained = data_internal::ResourceStorageAccess::reference(
-      *this, storage, storage->capacity(), allocator().owns(*storage));
+      *this, storage, storage->capacity(), false);
   if (!retained.ok())
     return Answer(retained.status());
   return Answer(

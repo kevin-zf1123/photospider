@@ -91,6 +91,14 @@ Effectful call 包含纯 preparation 与一个终端 effect task。它仅在退�
 
 CPU invocation 接收不可变输入 view、独占预分配输出、私有有界 scratch、参数和 cancellation。同步 `invoke` 在全部访问与内部工作结束后返回 status。Worker 以 release 顺序发布，coordinator 以 acquire 顺序消费。基础 kernel 每 task 使用一个 worker；并行阶段降低为 task，不通过嵌套 pool job 阻塞 worker。
 
+当单个 Return 块中的 Host CPU 任务构成串行链时，物理执行器允许协调线程借用一个空闲 CPU worker 配额。按块内顺序，从第二个任务起，每个任务都须依赖前一个任务。协调线程按正常的公平准入顺序取得配额，且借用时 FIFO 须为空。默认可借用配额的任务包括至多 64 KiB 的连续 Host COPY，以及工厂明确声明工作量有界、无阻塞且独立于线程身份和继承浮点状态的 ABI 8 kernel。仿射矩阵构造算子带有这一声明。
+
+对已知执行时间短的回调，可设置 `PHOTOSPIDER_PHYSICAL_INLINE_CPU=serial`，使至少含两个任务的链也允许纯 ABI 9 kernel 借用配额。选择该模式的调用方须确认这些回调可以在协调线程上运行，且不会阻塞协调线程或依赖 worker 身份及线程局部状态。CPU 池忙时任务进入队列。直接调用沿用相同的取消、工作量记账、完成和退休流程。协调线程在调用前发布进度。等待 Run 结束的 join 和 Context 关闭使用独立的终态通知。
+
+当单个 Return 块由纯 Host CPU 调用组成且 tile 缓存关闭时，执行器可以将同一调用的就绪任务分包。按配置的 worker 数计算，最大调用平均每个 worker 至少有 32 个任务时，默认每包上限为八个任务，较小调用的上限为两个。每次领取还参考当前就绪队列长度、该 Run 的 CPU lane 数和可用队列配额。`PHOTOSPIDER_PHYSICAL_CPU_GROUP=1` 可切换为逐任务领取。
+
+对于连续 CPU 任务读取相同 Host 视图或依次循环移位的调用，准备阶段逐项校验 tile、端口和布局后，可共享一份有序输入描述。每次激活持有这组 tile，直至最后一个消费者结算或跳过。首个消费者就绪时，协调线程将本次的分配地址和 Result 对象 ID 绑定到两个数组。循环移位的调用按同一偏移借用两个数组的切片。Frame 的可选分配超出预算时，各 lane 逐任务绑定视图。
+
 Backend 逻辑接口为 `SubmitResult submit(const Invocation&, CompletionSlot&) noexcept`，返回 `Rejected(Status)` 或 `Accepted(Ticket)`。接受后转移 owner，直到恰好一次 completion；拒绝时 owner 留在 coordinator，且不排入 completion。Submit 前先准备 slot，因此允许同步完成。Callback 只写有界 status 并唤醒，不分配、不运行用户代码。
 
 GPU encode 和 queue 接受不使输出可读。Input/output/scratch、参数、command、pipeline/module owner 和 completion slot 保持到设备停止访问。Host 可见完成包含必要 cache maintenance。GPU 消费者需要 access/layout transition 与内存可见性，共享内存也需要同步。跨域传输使用显式 COPY task。

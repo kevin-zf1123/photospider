@@ -14,6 +14,7 @@
 #include "common/registry.hpp"
 #include "photospider/ops/numeric/workflow_authoring.hpp"
 #include "photospider/ops/restoration.hpp"
+#include "photospider/plugin/initialized_host_scratch.hpp"
 
 namespace ps::plugin_internal::restoration {
 using namespace generation;  // NOLINT(build/namespaces)
@@ -271,13 +272,13 @@ OperationDefinition tv_operation(bool iso, bool early) {
     parameters.push_back({"atol", Type::Float64});
     parameters.push_back({"rtol", Type::Float64});
   }
-  return budgeted_operation(operation(
+  return initialized_host_scratch_operation(budgeted_operation(operation(
       tv_key(iso, early), 1, std::move(parameters),
       {{"output", tensor_schema(ElementType::Float64, {1, 1})}},
       [iso, early](const auto& in, const auto& p) {
         return std::make_shared<Tv>(iso, early, in, p);
       },
-      false, !early));
+      false, !early)));
 }
 }  // namespace
 }  // namespace ps::plugin_internal::restoration

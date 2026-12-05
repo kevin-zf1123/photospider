@@ -4,6 +4,10 @@
 
 #include "photospider/execution/execution.hpp"
 #include "photospider/plugin/executor_module_api.h"
+namespace ps::executor_sdk {
+struct CheckedHostBindings;
+struct HostInputCache;
+}  // namespace ps::executor_sdk
 namespace ps {
 namespace execution_internal {
 struct DiagnosticsState;
@@ -100,10 +104,12 @@ class PhysicalExecutionContext final {
    * Context/run limits or metadata/payload admission may fail with
    * ResourceExhausted. Callback exceptions never escape the Run boundary.
    */
-  Result<PhysicalRunHandle> submit(const PhysicalPreparedPlan& plan,
-                                   ExecutionBindings bindings = {},
-                                   const CancellationToken& cancellation = {},
-                                   ExecutionOptions options = {});
+  Result<PhysicalRunHandle> submit(
+      const PhysicalPreparedPlan& plan, const ExecutionBindings& bindings = {},
+      const CancellationToken& cancellation = {}, ExecutionOptions options = {},
+      executor_sdk::CheckedHostBindings* checked_inputs = nullptr);
+  // Optional SDK check storage; borrows the context lifetime.
+  std::weak_ptr<executor_sdk::HostInputCache> input_cache() const noexcept;
   Result<ResourceBudget> resource_budget() const;
   /** Release idle cache references before retrying a rejected admission.
    * Thread-safe; returns true if any entries were removed. Running readers

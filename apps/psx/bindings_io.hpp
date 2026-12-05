@@ -6,5 +6,6 @@
 namespace ps::tools::psx {
 ExecutionBindings read_bindings(const std::string& manifest,
                                 const ExecutionPlan& plan, Files* files,
-                                const ResourceBudget& root);
+                                const ResourceBudget& root,
+                                bool pack_spatial_fixtures = false);
 }  // namespace ps::tools::psx

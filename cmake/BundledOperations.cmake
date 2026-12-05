@@ -112,6 +112,7 @@ set(PHOTOSPIDER_OPERATION_SOURCES
   plugins/ops/05-filter/pyramid_authoring.cpp
   plugins/ops/05-filter/operations.cpp
   plugins/ops/05-filter/gaussian.cpp
+  plugins/ops/05-filter/gaussian_fast.cpp
   plugins/ops/05-filter/evaluate.cpp
   plugins/ops/05-filter/field_operations.cpp
   plugins/ops/05-filter/field_stencils.cpp
@@ -257,6 +258,7 @@ set_property(SOURCE plugins/ops/01-numeric/numeric_matrix.cpp APPEND PROPERTY
 if(APPLE AND PHOTOSPIDER_ENABLE_ACCELERATE)
   set_property(SOURCE
     plugins/ops/01-numeric/accelerated_matrix_apple.cpp
+    plugins/ops/05-filter/gaussian_fast.cpp
     plugins/ops/07-grade/invert.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS PHOTOSPIDER_HAS_ACCELERATE=1)
 endif()
@@ -397,6 +399,11 @@ endif()
 
 set_property(SOURCE ${PHOTOSPIDER_OPERATION_SOURCES} APPEND PROPERTY
   COMPILE_OPTIONS "-fno-fast-math" "-frounding-math" "-ffp-contract=off")
+# The native Gaussian callback establishes round-to-nearest on entry.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  set_property(SOURCE plugins/ops/05-filter/gaussian_fast.cpp APPEND PROPERTY
+    COMPILE_OPTIONS -O3 -fno-math-errno -fno-rounding-math)
+endif()
 # KEY evaluates the native COM equations; copies and discrete choices retain
 # IEEE semantics. These options apply only to the KEY operation sources.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

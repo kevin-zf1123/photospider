@@ -5,6 +5,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -12,7 +13,9 @@
 #include <vector>
 
 #include "photospider/core/resource_allocator.hpp"
+#include "photospider/core/resource_observation.hpp"
 #include "photospider/photospider.hpp"
+#include "src/lib/core/work_credits.hpp"
 #include "support/fixed_operation_fixture.hpp"
 
 namespace {
@@ -23,6 +26,172 @@ ResourceLimits limits(std::uint64_t host) {
   l.capacity[ResourceKind::Shared] = host;
   l.capacity[ResourceKind::Metadata] = host;
   return l;
+}
+int recallable_work() {
+  using core_internal::WorkCredits;
+  auto l = limits(16384);
+  l.maximum_work = 10;
+  l.maximum_stages = 0;
+  ResourceBudget root(l);
+  {
+    auto made = WorkCredits::create(root, 2);
+    PS_REQUIRE_OK(made);
+    auto group = made.take_value();
+    PS_CHECK(group->refill(0, 1, 10) && group->take(0, 2));
+    // Seven units are still available to other consumers. A failed stage
+    // check must neither charge work nor report the speculative ceiling.
+    Status failure;
+    PS_CHECK(!root.try_consume({4, 1}, failure) &&
+             failure.reason == FailureReason::StageLimit);
+    PS_CHECK(root.statistics().issued.work == 3 && group->fold() == 3);
+    PS_CHECK(group->refill(1, 2, 7));
+    PS_CHECK(!root.try_consume({6, 1}, failure) &&
+             failure.reason == FailureReason::WorkLimit);
+    PS_CHECK(root.try_consume({4}, failure));
+    PS_CHECK(!group->refill(1, 2, 7));
+    PS_CHECK(group->refill(1, 1, 7));
+    PS_CHECK(group->fold() == 3 && group->fold() == 0);
+  }
+  const auto stats = root.statistics();
+  PS_CHECK(stats.issued.work == 10 && stats.issued.stages == 0);
+  PS_CHECK(stats.live[ResourceKind::Metadata] == 0 &&
+           stats.allocated_metadata_bytes == 0);
+  ResourceBudget full;
+  auto made = WorkCredits::create(full, 1);
+  PS_REQUIRE_OK(made);
+  auto group = made.take_value();
+  PS_CHECK(group->refill(0, 2, UINT64_MAX));
+  PS_REQUIRE_OK(full.consume({UINT64_MAX - 3}));
+  PS_CHECK(!group->refill(0, 2, UINT64_MAX));
+  PS_CHECK(group->refill(0, 1, UINT64_MAX));
+  PS_CHECK(group->fold() == 3 && full.statistics().issued.work == UINT64_MAX);
+  return 0;
+}
+int concurrent_credit_recall() {
+  auto l = limits(32768);
+  l.maximum_work = 32000;
+  ResourceBudget root(l);
+  std::array<std::unique_ptr<core_internal::WorkCredits>, 2> groups;
+  for (auto& group : groups) {
+    auto made = core_internal::WorkCredits::create(root, 2);
+    PS_REQUIRE_OK(made);
+    group = made.take_value();
+  }
+  std::array<std::mutex, 2> refill;
+  std::array<std::uint64_t, 8> accepted{};
+  std::array<std::thread, 8> helpers;
+  std::atomic<unsigned> ready{0};
+  for (unsigned i = 0; i < helpers.size(); ++i)
+    helpers[i] = std::thread([&, i] {
+      const auto run = i % 2, lane = (i / 2) % 2;
+      ++ready;
+      while (ready.load() < helpers.size())
+        std::this_thread::yield();
+      for (unsigned n = 0; n < 4000; ++n) {
+        if (!groups[run]->take(lane, 3)) {
+          std::lock_guard<std::mutex> lock(refill[run]);
+          if (!groups[run]->refill(lane, 3, UINT64_MAX))
+            break;
+        }
+        accepted[i] += 3;
+      }
+    });
+  std::uint64_t external = 0, previous = 0;
+  bool monotonic = true;
+  for (unsigned n = 0; n < 2000; ++n) {
+    if (root.consume({1, 1}).ok())
+      ++external;
+    const auto s = root.statistics().issued;
+    monotonic &=
+        s.work >= previous && s.work <= l.maximum_work && s.stages == external;
+    previous = s.work;
+  }
+  for (auto& worker : helpers)
+    worker.join();
+  for (unsigned run = 0; run < groups.size(); ++run) {
+    std::uint64_t total = 0;
+    for (unsigned i = run; i < accepted.size(); i += 2)
+      total += accepted[i];
+    PS_CHECK(groups[run]->fold() == total);
+    external += total;
+  }
+  PS_CHECK(monotonic && root.statistics().issued.work == external);
+  return 0;
+}
+int ordered_credit_snapshots(bool direct_first) {
+  ResourceBudget root;
+  auto made = core_internal::WorkCredits::create(root, 2);
+  PS_REQUIRE_OK(made);
+  auto credits = made.take_value();
+  PS_CHECK(credits->refill(0, 1, UINT64_MAX) &&
+           credits->refill(1, 1, UINT64_MAX));
+  constexpr unsigned cycles = 2048;
+  std::atomic<bool> done{false};
+  std::thread worker([&] {
+    for (unsigned i = 0; i < cycles; ++i) {
+      if (direct_first)
+        root.consume({1});
+      else if (!credits->take(0, 1))
+        credits->refill(0, 1, UINT64_MAX);
+      if (!credits->take(1, 2))
+        credits->refill(1, 2, UINT64_MAX);
+    }
+    done.store(true, std::memory_order_release);
+  });
+  bool valid = true;
+  std::uint64_t last = 2;
+  do {
+    const auto sampled = root.statistics().issued.work;
+    // A one-unit debit happens before the two-unit debit in every cycle.
+    valid &= sampled >= last && (sampled - 2) % 3 != 2;
+    last = sampled;
+    std::this_thread::yield();
+  } while (!done.load(std::memory_order_acquire));
+  worker.join();
+  PS_CHECK(valid && credits->fold() == 2 + (direct_first ? 2 : 3) * cycles &&
+           root.statistics().issued.work == 2 + 3 * cycles);
+  return 0;
+}
+int credit_registration_lifetime() {
+  ResourceBudget root(limits(16384));
+  std::atomic<bool> done{false}, consistent{true};
+  std::thread observer([&] {
+    std::uint64_t last = 0;
+    while (!done.load()) {
+      const auto sample = root.statistics().issued.work;
+      if (sample < last)
+        consistent = false;
+      last = sample;
+    }
+  });
+  bool complete = true;
+  for (unsigned i = 0; i < 512; ++i) {
+    auto group = core_internal::WorkCredits::create(root, 2);
+    if (!group.ok() || !group.value()->refill(0, 3, UINT64_MAX)) {
+      complete = false;
+      break;
+    }
+  }
+  done = true;
+  observer.join();
+  const auto stats = root.statistics();
+  PS_CHECK(consistent && complete && stats.issued.work == 3 * 512);
+  PS_CHECK(stats.allocated_metadata_bytes == 0 &&
+           stats.live[ResourceKind::Host] == 0);
+  ResourceBudget tiny(limits(1));
+  ErrorCode failure = ErrorCode::Ok;
+  ResourceAllocationScope scope(tiny, &failure);
+  ResourceAdmissionFailure rejected;
+  bool recorded = false;
+  core_internal::ResourceAdmissionScope admission(tiny, &rejected, &recorded);
+  auto optional = core_internal::WorkCredits::create(tiny, 2, true);
+  PS_CHECK(!optional.ok() && optional.status().message.empty() &&
+           optional.status().reason == FailureReason::CapacityLimit);
+  PS_CHECK(!recorded && failure == ErrorCode::Ok);
+  PS_CHECK(!core_internal::WorkCredits::create(tiny, 2).ok());
+  PS_CHECK(recorded && failure == ErrorCode::ResourceExhausted);
+  PS_CHECK(tiny.statistics().live[ResourceKind::Host] == 0);
+  return 0;
 }
 int concurrent_work() {
   ResourceLimits l;
@@ -377,6 +546,11 @@ int concurrent_references() {
 
 }  // namespace
 int main() {
+  PS_CHECK(recallable_work() == 0);
+  PS_CHECK(concurrent_credit_recall() == 0);
+  PS_CHECK(ordered_credit_snapshots(false) == 0);
+  PS_CHECK(ordered_credit_snapshots(true) == 0);
+  PS_CHECK(credit_registration_lifetime() == 0);
   PS_CHECK(available_capacity() == 0);
   PS_CHECK(ledger() == 0);
   PS_CHECK(concurrent_work() == 0);

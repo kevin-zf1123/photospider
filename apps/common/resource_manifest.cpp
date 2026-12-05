@@ -6,10 +6,11 @@
 
 namespace ps::tools {
 ResourceSet read_resources(const std::string& manifest, Files* files,
-                           const ResourceBudget& root) {
+                           const ResourceBudget& root,
+                           const std::string* manifest_text) {
   if (manifest.empty())
     return {};
-  JsonDocument document(files->read(manifest));
+  JsonDocument document(manifest_text ? *manifest_text : files->read(manifest));
   auto json = document.root();
   json.fields({"format", "version", "resources"});
   format(json, "photospider.resources");

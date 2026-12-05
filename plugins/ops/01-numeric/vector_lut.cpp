@@ -31,6 +31,7 @@ struct Lookup final : Program {
   ElementType type;
   fast_curve::Edge edge;
   Lookup(const std::vector<OperationMetadata>& input, const Parameters& p) {
+    reads_singletons_by_slot = true;
     const auto& q = tensor(input.at(0), true);
     const auto& table = tensor(input.at(1), true);
     const auto& axis = tensor(input.at(2), true);
